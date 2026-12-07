@@ -21,6 +21,9 @@ HARNESS_VERSION
 # --- 回滚备份（原始 dsh 文件） ---
 .backup/
 
+# --- 本地编码代理配置（settings.local.json 含本机用户名/路径等隐私，绝不入库） ---
+.qoder/
+
 # --- 系统/编辑器 ---
 Thumbs.db
 Desktop.ini

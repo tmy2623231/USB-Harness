@@ -14,65 +14,85 @@
 | 工具/插件体系（文件、Shell、Web 搜索、MCP 等） | ✅ 100% | 全部随 npm 包携带 |
 | 会话持久化（SQLite） | ✅ 100% | 存于 `data/dsh/storages`，随盘 |
 | 凭据/配置持久化 | ✅ 100% | 存于 `data/dsh/.credentials.yaml` 与 `settings.yaml` |
-| **社区插件安装（`dsh plugin`）** | ⚠️ 部分 | 依赖 pnpm；仅 NTFS/本地磁盘可用，exFAT/FAT32 受限 |
+| **社区插件安装（`dsh plugin`）** | ⚠️ 部分 | 依赖 pnpm；仅 NTFS/本地磁盘可用，exFAT/FAT32 受限（可选扩展，不影响核心运行） |
+| `dsh web --public-url / --tls-cert / --tls-key` | ✅ 100% | 0.2.2-rc.5 新增参数；本项目启动器默认不传，按需手动调用 `dsh web` |
+| 原生 symlink-free 模块解析 | ✅ 100% | 0.2.2-rc.5 上游原生兼容 FAT32/exFAT，无需复制回退补丁 |
 
 ## 2. 文件系统兼容
 
+> `0.2.2-rc.5` 起 `dsh-app-boot` 重构为 `profile-resolution-bootstrap.js`，采用**无符号链接**
+> 的模块解析：不向 `profiles/node_modules/` 写 junction，`profiles/node_modules/` 也不再产生
+> 数百 MB 的真实包副本。核心运行不依赖文件系统是否支持 symlink。
+
 | 文件系统 | 核心运行 | `dsh plugin`（pnpm） | 备注 |
 |----------|----------|----------------------|------|
-| NTFS | ✅ | ✅ | 首选，全功能（链接方式最省空间） |
-| exFAT | ✅ | ⚠️ 受限 | 跨平台大文件友好；符号链接不可用时自动回退为目录复制，核心照常可用；装插件建议改 NTFS |
-| FAT32 | ✅ | ❌ | 回退复制可运行；受单文件 4GB 限制 + 性能差，不推荐 |
+| NTFS | ✅ | ✅ | 首选，全功能；读写性能最好 |
+| exFAT | ✅ | ⚠️ 受限 | 跨平台大文件友好；核心运行原生兼容，不依赖链接 / 副本；装插件建议改 NTFS |
+| FAT32 | ✅ | ❌ | 核心运行原生兼容；受单文件 4GB 限制 + 性能差，不推荐 |
 
 ## 3. 运行环境兼容
 
 | 项 | 状态 | 依据 |
 |----|------|------|
-| Node.js 22.x LTS（≥22.19） | ✅ 推荐 | dsh 要求 `^22.19.0 \|\| >=24.0.0`，本项目锁定 22.23.2 |
-| Node.js 24.x（≥24.0） | ✅ 兼容 | 同一 `engines` 范围 |
-| Node.js 23.x | ❌ 不支持 | dsh 官方明确排除 23 |
+| Node.js 24.x（≥24.9.0） | ✅ 推荐 / 锁定 | dsh `engines.node` 为 `>=24.9.0`，本项目锁定 **24.23.0 LTS Krypton** |
+| Node.js 22.x | ❌ 不支持 | 0.2.2-rc.5 起 `engines` 收紧为 `>=24.9.0`，22.x 不再满足 |
+| Node.js 23.x | ❌ 不支持 | 上游明确排除 23；新 `engines` 下同样不满足 |
 | Windows 10/11 x64 | ✅ 交付目标 | — |
 | macOS / Linux | 🔧 可扩展 | 需另行下载对应 Node 构建，脚本逻辑一致 |
 
-## 4. 已验证项（2026-08-21 实装 / 2026-08-30 升级 rc.2 复核 / 2026-09-17 升级 0.1.5-rc.2 复核）
+## 4. 已验证项（2026-08-21 实装 / 2026-09-17 升级 0.1.5-rc.2 复核 / 2026-12-07 升级 0.2.2-rc.5 复核）
 
 | 验证项 | 结果 | 方法 |
 |--------|------|------|
-| `@deepseek-ai/dsh` 包存在且可安装 | ✅ v0.1.5-rc.2 | `npm view` + 本地 `npm install` |
-| `brand-patch` 全部 17 个文件的基线版本 | ✅ 与 0.1.5-rc.2 一致 | 逐个 diff `patch` / 旧版 / 新版三方对比（17 安全 / 0 需确认 / 0 阻断 / 0 异常） |
-| dsh CLI 启动器参数（`--profile`/`--patch`/`--dump-config`/`web`/`plugin`/`--from-default-profile`） | ✅ | 读取 `lib/bin.js` 源码 |
+| `@deepseek-ai/dsh` 包存在且可安装 | ✅ v0.2.2-rc.5 | npm `dist-tags.latest` + 本地 `npm install` |
+| `brand-patch` 全部 18 个文件（覆盖 12 个包）的基线版本 | ✅ 与 0.2.2-rc.5 一致 | `dsh_patch_compat_check.py --base 0.2.2-rc.5 --target 0.2.2-rc.5 --expect-base 0.2.2-rc.5`：安全 18 / 需确认 0 / 阻断 0 / 异常 0 |
+| 重建幂等性 | ✅ 零差异 | `rebuild-patch.py --diff` 对 0.2.2-rc.5 上游基线重建结果 100% 对应 |
+| 浏览器端补丁模块可求值 | ✅ 4/4 PASS（0 FAIL） | `eval-client-module.mjs` 对 4 个 `client.js` 求值；负对照注入未声明标识符正确报 FAIL |
+| JS 语法检查 | ✅ 12/12 退出码 0 | `node --check` 逐个文件 |
+| dsh CLI 启动器参数（`--profile`/`--patch`/`--dump-config`/`web`/`plugin`/`--from-default-profile`） | ✅ | 读取 CLI 入口源码（0.2.2-rc.5 的 `lib/bin.js` 为薄 shim，品牌替换在新 chunk） |
 | `DSH_HOME` 环境变量可重定向 | ✅ 官方支持 | 官方文档/第三方实测一致 |
-| 默认端口 3080、仅监听 loopback | ✅ | 官方 README |
-| `--no-open` 标志 | ✅ | 官方 README |
-| Node 22.x 最新 LTS 版本号 | ✅ v22.23.2 (Jod) | `nodejs.org/dist/index.json` |
-| **实测：E: U 盘全流程安装** | ✅ 535MB | `npm install`（430 包，6 分钟） |
-| **实测：`dsh --version`** | ✅ 0.1.5-rc.2 | 便携 Node 22.23.2 运行 |
-| **实测：`dsh web` 启动** | ✅ HTTP 200 | `--port 3080 --no-open`，真实服务响应 |
-| **实测：web 子命令参数** | ✅ | `--port`（含 0=自动选端口）/`--host`/`--no-open` 均确认 |
-| **实测：`@deepseek-ai/*` 模块解析** | ✅ 95 个说明符全部可解析，缺失 0 | 扫描安装树全部 `.js/.mjs/.cjs` 的 import 说明符逐个 `createRequire().resolve()` |
-| **实测：`dsh --profile headless`（命令行模式）** | ✅ 插件树加载成功 | 便携 Node 直调 `lib/bin.js` |
-| **实测：Web 首页全链路** | ✅ 200 | `token → 303 + Set-Cookie → cookie → 200`，`<title>USB Harness</title>`，4 个 JS/CSS 资源全部 200 |
-| **实测：冒烟测试** | ✅ 9/9 用例通过（100%） | `bash .patch-tools/smoke-local.sh`，退出码 0 |
+| 默认端口 3080 + `--host 0.0.0.0` 双点放行 | ✅ | `dsh-host-webserver/lib/index.js` 与 `dsh-web-app/lib/startup.js` 定制断言；`resolveLanTrust` 自动信任本机非回环 IPv4 |
+| `--no-open` 标志 | ✅ | 官方 README + 启动器实传 |
+| Node 24.x 最新 LTS 版本号 | ✅ v24.23.0 (Krypton) | `nodejs.org/dist/index.json` |
+| **实测：`dsh --version`** | ✅ 0.2.2-rc.5 | 便携 Node 24.23.0 运行 |
+| **实测：`dsh web` 启动到就绪 URL** | ✅ ≈ 3.93 s | Win11 实机运行 `scripts/launch-windows.ps1 web`，实时打印 `dsh web: http://127.0.0.1:3080/?token=...` 与 LAN 行 |
+| **实测：web 子命令参数** | ✅ | `--port`（含 0=自动选端口）/`--host`/`--no-open`，以及 0.2.2-rc.5 新增的 `--public-url`/`--tls-cert`/`--tls-key` |
+| **实测：`@deepseek-ai/*` 模块解析** | ✅ 669 节点全闭包；`react` 等 4 包零声明 | 静态说明符扫描；前端已由 Vite 预打包进 `dist/assets/vendor-*.js` |
+| **实测：`dsh --profile headless`（命令模式）** | ✅ 插件树加载成功 | 便携 Node 直调 CLI 入口 |
+| **实测：Web 首页全链路** | ✅ 200 | `token → 303 + Set-Cookie → cookie → 200`，`<title>USB Harness</title>`；`dsh-web.log` 169 B 含完整 URL |
+| **实测：Issue #5 负对照** | ✅ | 旧写法在 PS 5.1 下抛 `RemoteException`、`dsh-web.err.log` 0 B；新写法双流各归各位；Ctrl+C 后 3080 端口与 node 子进程零残留 |
+| **实测：LAN 信任围栏（Issue #4）** | ✅ 2 正 3 负全通过 | `Host: 198.51.100.42:3080` 与真实 LAN IP 均 `303` + 非 `Secure` Set-Cookie，`POST /api/settings/describe` 200 / `result.ok=true` / `namespaces>0`；无 Cookie 401、`evil.example` 与未信任 IP 各 403；启动器 `Get-TrustedHosts` / `get_trusted_hosts` 透传断言 PASS |
+| **实测：`--trusted-host` 额外信任** | ✅ | VM NAT / WSL2 / 反代 / 主机名场景通过 `config/launch.conf` 的 `trusted_hosts` 或 `DSH_TRUSTED_HOSTS` 透传；留空时行为不变 |
+| **实测：CLI 双流分离（用例 10）** | ✅ 0 SKIP | 离线 Mock LLM Server（生产 `llm-pi-ai`，0 外网依赖）发射 reasoning + answer；rc=0，stdout 含「收到」且无推理泄漏，stderr 含 `reasoning` + `mock-smoke-reasoning-step` |
+| **实测：冒烟测试** | ✅ 全量 0 SKIP | `bash .patch-tools/smoke-local.sh` 退出码 0；用例 10 双流分离、用例 13 LAN 信任围栏 E2E 均 PASS，CI 同步覆盖 |
 
-### 已知坑位（2026-08-21 实装记录 / 2026-09-17 按 0.1.5-rc.2 重定）
+### 已知坑位（2026-08-21 实装记录 / 2026-12-07 按 0.2.2-rc.5 重定）
 
 1. **npm 大依赖树解析卡死**（20 分钟纯 CPU 空转、零网络）→ 需加 `--legacy-peer-deps`。
 2. **peer 依赖未被主包 bundle 携带**：多个 `dsh-*` 子包把彼此声明为 `peerDependencies`，
    主包 bundle 未包含 → `--legacy-peer-deps` 会跳过这些 peer，启动报
    `ERR_MODULE_NOT_FOUND`。**修复**：显式补齐缺失的 peer 包（见 `scripts/setup-windows.ps1`
-   注释）。**该问题在 0.1.5-rc.2 下依然存在**，且补齐清单**必须逐版本重定**：
-   - `0.1.1-rc.2` 下为 **25** 个；`0.1.5-rc.2` 下为 **26** 个（多数旧条目已随主包打进依赖树，无需再列）。
-   - 重定方法：扫描安装树里全部 `.js/.mjs/.cjs` 的 `@deepseek-ai/*` import 说明符，
-     逐个做模块解析，**凡解析不到的即为缺失项**。实测 95 个说明符全部可解析、缺失 0。
+   注释）。**该问题在 0.2.2-rc.5 下依然存在**，且补齐清单**必须逐版本重定**：
+   - `0.1.1-rc.2` 为 **25** 个；**`0.1.5-rc.2` 实测为 71 个注册表 peer（含第三方共 77 项）**——
+     旧文档里的「26 个」是把「主包自动覆盖 26 个」误当成补齐数，本次已修正；
+     **`0.2.2-rc.5` 为 86 项**（84 个注册表 peer + 2 个第三方）。
+   - 重定方法：遍历 npm 注册表依赖闭包，取所有 `peerDependencies` 的并集，再减去主包
+     `dependencies` 已自动覆盖的部分。放宽上限至 `max_nodes=800, depth<6` 后实测：
+     扫描 **314** 个子包，发现 **110** 个 peer，主包自动覆盖 **26** 个，
+     注册表需显式补齐 **84** 个（83 个 `@deepseek-ai/dsh-*` + 1 个
+     `@deepseek-ai/cordis-plugin-group@^1.1.0`），加 2 个 `ws` optional 第三方包
+     （`bufferutil@^4.0.1`、`utf-8-validate@^5.0.2`）合计 86 项；缺失数 0。
+     全闭包 669 节点确认 `react` / `react-dom` / `@types/react` / `@cfworker/json-schema`
+     零声明，已从清单与 CI `react 18` 断言中移除。
    - **反面教材**：用「跑一次 dsh，看报哪个包缺失就补哪个」的做法**会严重漏报**
-     （本次实测只报出 1 个，实际缺 26 个）——因为绝大多数模块是**懒加载**的，
-     单次启动根本不会触达；必须做静态说明符扫描。详见
+     （实测只报出 1 个，而注册表闭包实际需补 86 个）——因为绝大多数模块是**懒加载**的，
+     单次启动根本不会触达；必须做静态依赖闭包扫描。详见
      [TROUBLESHOOTING.md](./TROUBLESHOOTING.md#peer-依赖补齐清单的重定方法)。
    > 注意：`brand-patch` 内的文件是针对具体 dsh 版本改写的，**升级版本号时必须同步重做补丁**，
    > 否则会出现「装新版、打旧版补丁」的错配：轻则定制失效（如品牌回退、`0.0.0.0` 被重新拦截），
    > 重则启动时因缺少新版导出而崩溃。**补丁必须按「新上游基线 + 重新施加定制意图」重建，
-   > 不能整文件沿用上一版的补丁产物**——17 个补丁文件里有 9 个曾是上一版的整文件快照，
-   > 直接沿用会把这些文件的上游修复全部回滚掉。
+   > 不能整文件沿用上一版的补丁产物**——上一版 17 个补丁文件里有 9 个曾是整文件快照，
+   > 直接沿用会把这些文件的上游修复全部回滚掉；本版已重建为 18 个文件 / 12 个包。
 3. **npm 缓存 EPERM**：强杀进程残留的缓存锁会触发 `EPERM` 打不开缓存文件 →
    `scripts/setup-windows.ps1` 已把 npm 缓存移入项目内 `.cache/npm-cache`（随盘，避开系统盘）。
 4. **PowerShell `$Host` 是只读自动变量**：早期 `start.ps1` 曾把监听地址参数命名为 `-Host`
@@ -86,6 +106,67 @@
 
 > 变更来源：`deepseek-ai/deepseek-harness` 的 tag 区间 compare（上游无 CHANGELOG、不发 GitHub Release）。
 > 同步流程见 [RELEASE_README_SYNC.md](./RELEASE_README_SYNC.md)。
+
+### 0.1.5-rc.2 → 0.2.2-rc.5（本项目 2026-12-07 跟进）
+
+> 锁定版本由 npm `dist-tags.latest` 确定：`@deepseek-ai/dsh` `0.1.5-rc.2` → **`0.2.2-rc.5`**。
+> 便携 Node `22.23.2` (Jod) → **`24.23.0` (Krypton)**，`engines.node` 收紧为 **`>=24.9.0`**。
+
+#### 新功能
+
+| 变更 | 证据 | 用户可见性 |
+|------|------|-----------|
+| `dsh web` 新增 `--public-url <url>` | 上游 0.2.2-rc.5 `web` 子命令参数 | 反向代理场景可注入外部访问地址；本项目默认启动器不传 |
+| `dsh web` 新增 `--tls-cert <file>` / `--tls-key <file>` | 同上 | 可直挂 HTTPS 证书；本项目默认启动器不传 |
+| 原生 symlink-free 模块解析（上游 `dsh-app-boot` → `profile-resolution-bootstrap.js`） | 上游包内容三方 diff | 无感但收益明显：FAT32/exFAT 原生兼容，不再有数百 MB 副本；Win11 冷启动到就绪 URL 实测 ≈ 3.93 s（旧版约 8.3 s） |
+
+#### 行为变更
+
+| 变更 | 证据 | 需要的动作 |
+|------|------|-----------|
+| `engines.node` 由 `^22.19.0 \|\| >=24.0.0` 收紧为 `>=24.9.0` | npm 包元数据 | **Node 22.x / 23.x 不再支持**；必须换用含便携 Node 24.23.0 的完整包，不能只替换 dsh 包 |
+| `dsh-client-connection` 拆为 `client.browser.js` + `client.node.js` | 上游包内容 diff | 无感；两者均无品牌文案，旧补丁已移除 |
+| `dsh/lib/bin.js` 变为薄 shim，品牌替换迁移到 `bin-CwxESKe-.js` / `plugin-DC80YBt4.js` | 上游包内容 diff | 无感；CLI 入口仍可用，`dsh --help` 实测 `DeepSeek=0 / USB Harness>=1` |
+
+#### 破坏性变更
+
+| 变更 | 旧 | 新 | 迁移动作 |
+|------|----|----|----------|
+| Node 运行时下限 | `^22.19.0 \|\| >=24.0.0`（22.x 可用） | `>=24.9.0` | 升级到 Node 24.23.0 LTS Krypton；使用下载即用的完整包 |
+
+> 除此之外，本次区间未发现配置项改名 / 删除类破坏性变更；执行档位仍为 `web` / `acp` / `headless` / `sdk`。
+
+#### 废弃 / 移除（本项目补丁）
+
+| 项 | 状态 | 替代方案 |
+|----|------|----------|
+| `dsh-app-boot/lib/index.js` 的 `cpSync` 复制回退补丁 | **已移除** | 上游原生 symlink-free，无需补丁 |
+| `dsh-client-connection/lib/client.js` 补丁 | **已移除** | 上游拆分为 browser/node 两文件且无品牌文案 |
+| `dsh-client-ui-renderer/lib/client.js` 补丁 | **已移除** | 上游已移出标题逻辑且无品牌差异 |
+| `dsh/lib/bin.js` 品牌补丁 | **已移除** | 品牌迁移到 `bin-CwxESKe-.js` / `plugin-DC80YBt4.js` 两个新补丁 |
+
+#### 冲突差异（本项目保留的定制，逐条说明）
+
+| # | 差异点 | 上游行为 | 本项目行为 | 保留原因 |
+|---|--------|----------|-----------|----------|
+| 1 | `--host 0.0.0.0` | 显式拒绝（安全理由） | 双点放行：`dsh-host-webserver/lib/index.js` 移除 `isWildcardAddress` 抛错，`dsh-web-app/lib/startup.js` 移除 `isWildcardHost` 报错 | U 盘插一台机器、手机/平板/同事浏览器经局域网访问是核心场景；已有 token 交换 cookie 的 browser-trust fence，必须只在可信内网使用 |
+| 2 | 本机非回环 IPv4 / 额外 Host | 不自动信任 | `dsh-web-app/lib/startup.js` 将其加入 `trustedHosts`；`dsh-web-app/lib/index.js` 归一化回环为 `127.0.0.1:<port>` 并广播**带 token** 的 `(LAN: ...)`；启动器把 `trusted_hosts` / `DSH_TRUSTED_HOSTS` 转成 `--trusted-host` | 浏览器不可访问 `0.0.0.0`，须给出可点击地址且 LAN 访问 `/api` 正常；VM NAT / WSL2 / 反代 / 主机名的 Host 需显式声明 |
+| 3 | 符号链接 | 0.2.2-rc.5 上游原生 symlink-free | 沿用上游，不再有复制回退补丁 | FAT32/exFAT 原生兼容，省去 `profiles/node_modules/` 数百 MB 副本 |
+| 4 | 品牌标识 / 产品名 / 欢迎文案 / 系统提示词 | DeepSeek 品牌 | 「USB Harness」自绘 SVG 标识与文案（含暗色 `favicon-dark.svg`） | 去品牌化，避免用户误认为官方发行版 |
+| 5 | 官方 DeepSeek 通道与默认模型 | 官方默认启用 / 官方 provider | `agent-default-model` 保持 `provider: deepseek` / `model: deepseek-chat` 但**无路由**；`llm-deepseek` / `llm-deepseek-account` / `deepseek-account` / `web-search-deepseek` / `web-deepseek-api` 全部禁用，仅保留自定义 OpenAI 兼容网关 | 沿用 `0.1.5-rc.2.7` 决策：不绑定官方通道，密钥与网关由使用者自行提供 |
+| 6 | Web 首页 `${title}` / polyfill / 静态资源 | 官方标题、相对路径 | `USB Harness` 标题 + `crypto.randomUUID` polyfill + 静态资源绝对路径 | 兼容旧浏览器与 U 盘本地打开场景 |
+| 7 | 权限模式 / 去 Preview 角标 / 自定义网关引导 | 英文 / 有 Preview 角标 / 官方引导 | 中文化（只读 / 工作区可写 / 完全访问）、去角标、引导自定义 OpenAI 兼容网关 | 面向中文终端用户 |
+
+#### 问题修复
+
+| 修复 | 说明 |
+|------|------|
+| GitHub Issue #5（`win11下使用无法出现web链接`） | 旧 `Start-Web` 在 PS 5.1 全局 `$ErrorActionPreference='Stop'` 下用 `2>>$ErrLog` 加 `Tee-Object` 管道接管输出，stderr 每行被包成终止性 `RemoteException`、管道中断，`dsh web:` URL 被吞且 err.log 写 0 B。改为 .NET `Process` + 并发 `ReadLineAsync()` 双流实时回显 / `AutoFlush` 落盘，8s/25s 心跳，`try/finally` 中 `taskkill /T /F` 清理进程树。Win11 实机 3.93 s 打印带 token 的 URL，负对照证实旧写法必然失败 |
+| GitHub Issue #4（LAN 信任围栏） | `0.1.5-rc.2.x` 的 `trustedHosts` 为空且 `(LAN: ...)` 不带 token，局域网设备打开设置页报「加载提供方目录失败: settings are unavailable in this browser」或 401/403。`0.2.2-rc.5` 在 `--host 0.0.0.0` 下自动信任本机非回环 IPv4，`(LAN: ...)` 带 token；额外 Host 由 `trusted_hosts` / `DSH_TRUSTED_HOSTS` 透传 `--trusted-host`。CI 与冒烟用例 13 覆盖 303 非 Secure + describe 200 + 401/403/403 |
+| 品牌补丁重建 | 18 个文件按 0.2.2-rc.5 上游基线重建，校验安全 18 / 需确认 0 / 阻断 0 / 异常 0；4/4 `client.js` 可求值、12/12 `node --check` 通过 |
+| peer 补齐清单重定 | 25 → 26（0.1.5-rc.2 实为 71）→ **86 项（0.2.2-rc.5）**；移除 `react` 等零声明包 |
+
+> 完整移植记录、逐条实测与隐私扫描见 [UPGRADE_REPORT_0.2.2-rc.5.md](./UPGRADE_REPORT_0.2.2-rc.5.md)。
 
 ### 0.1.1-rc.2 → 0.1.5-rc.2（本项目 2026-09-17 跟进）
 
@@ -191,9 +272,14 @@
 
 ## 6. 边界与风险
 
+> **已解决（0.2.2-rc.5）**：GitHub Issue #4 的 LAN 信任围栏问题（空 `trustedHosts` / LAN URL 不带 token）
+> 已修复，CI 与冒烟用例 13 用 2 正 3 负对照守护；用例 10 双流分离改由离线 Mock LLM 实测，本地冒烟 0 SKIP。
+> 下列为仍需关注的风险。
+
 | 风险 | 等级 | 缓解 |
 |------|------|------|
-| dsh 预发布版本破坏性变更 | 中 | 锁定 `@deepseek-ai/dsh` 与 Node 版本号；升级走独立脚本 |
+| dsh 预发布版本破坏性变更 | 中 | 锁定 `@deepseek-ai/dsh` `0.2.2-rc.5` 与便携 Node `24.23.0`（`>=24.9.0`）；升级走下载完整包 |
+| Node 22.x / 23.x 已不满足 `engines` | 中 | 必须换用含 Node 24.23.0 的完整包，不能只更新 dsh 包 |
 | U 盘丢失 → 凭据泄露 | 高 | BitLocker/VeraCrypt 加密 U 盘 |
 | 宿主机禁止从可移动盘执行 | 低 | 复制到本地磁盘运行（脚本已支持） |
 | exFAT 装社区插件失败 | 低 | 改用 NTFS，或本地磁盘装好再拷回 |

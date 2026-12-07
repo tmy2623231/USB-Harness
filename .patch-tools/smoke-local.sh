@@ -21,7 +21,7 @@ cd "$ROOT"
 
 # 【关键】传给 node.exe 的路径必须是 Windows 形式（D:/...）。
 # Git Bash 的 POSIX 形式（/d/...）会被 node 当成非法路径，表现为
-# 秒退且只打印 "Node.js v22.23.2"（无报错正文），极易误判为"卡死/崩溃"。
+# 秒退且只打印 "Node.js v24.23.0"（无报错正文），极易误判为"卡死/崩溃"。
 ROOT_W="$(pwd -W 2>/dev/null || pwd)"
 
 # 默认指向**真实 U 盘布局**（.cache/…），与 setup 脚本装出来的东西一致。
@@ -35,6 +35,47 @@ NODE="$NODE_DIR/node.exe"
 CLI="$APP_DIR/node_modules/@deepseek-ai/dsh/lib/bin.js"
 DSH_HOME_TEST="$WORK_DIR/dsh-smoke"
 LOG="$WORK_DIR/smoke.log"
+
+# ---------------------------------------------------------------------------
+# 原生 Windows 路径转换（所有传给 node.exe / curl.exe 的文件路径都要过这一层）
+# $WORK_DIR 默认已是 D:/... 形式，cygpath -m 对它是幂等的；mktemp 给的是 /tmp/...，
+# 不经转换会让 node.exe 写到错误盘符或找不到目录。
+# ---------------------------------------------------------------------------
+to_node_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 后台服务 PID 登记 + 全局兜底清理：用例 10 的 Mock Server 与用例 13 的 web 服务
+# 都直接由 bash 拉起（不外包多层 timeout 脚本），保证 kill 打得到 node.exe 本体。
+# Ctrl+C / SIGTERM / 异常退出时由 trap 统一收尸，绝不留孤儿进程占端口。
+# ---------------------------------------------------------------------------
+BG_PIDS=()
+register_bg() { BG_PIDS+=("$1"); }
+unregister_bg() {
+  local target="$1" i
+  for i in "${!BG_PIDS[@]}"; do
+    [ "${BG_PIDS[$i]}" = "$target" ] && unset 'BG_PIDS[$i]'
+  done
+  return 0
+}
+cleanup() {
+  local p
+  for p in "${BG_PIDS[@]}"; do
+    [ -n "$p" ] && kill "$p" 2>/dev/null || true
+  done
+  for p in "${BG_PIDS[@]}"; do
+    [ -n "$p" ] && wait "$p" 2>/dev/null || true
+  done
+  BG_PIDS=()
+}
+trap 'cleanup' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$WORK_DIR"
 
@@ -55,8 +96,21 @@ SKIP=0
 RESULTS=()
 
 ts() { date '+%H:%M:%S'; }
-say() { printf '[%s] %s\n' "$(ts)" "$*"; }
+say() { printf -- '[%s] %s\n' "$(ts)" "$*"; }
 hr()  { printf '%s\n' "----------------------------------------------------------------"; }
+
+# ---------------------------------------------------------------------------
+# 版本单一数据源：从 scripts/setup-windows.ps1 解析 $DshVersion（与 CI 同口径）。
+# 硬编码版本号曾导致 dsh 升级后用例 1/4 仍拿旧版本做断言 —— 表面全绿、实则测了个假。
+# 解析失败直接退出，绝不回退到某个"猜测"的版本。
+# ---------------------------------------------------------------------------
+EXPECTED_DSH_VER="$(sed -n "s/^[[:space:]]*\[string\]\$DshVersion[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" \
+  scripts/setup-windows.ps1 2>/dev/null | head -1)"
+if [ -z "$EXPECTED_DSH_VER" ]; then
+  printf '!! 无法从 scripts/setup-windows.ps1 解析 $DshVersion，中止冒烟测试\n' >&2
+  exit 2
+fi
+say "锁定版本 EXPECTED_DSH_VER = $EXPECTED_DSH_VER"
 
 # 记录用例结果
 record() {
@@ -116,13 +170,13 @@ unset CODEBUDDY_SAFE_DELETE_BULK_STATE_DIR CODEBUDDY_TOOL_CALL_ID CODEBUDDY_SAFE
 # 用例 1：dsh --version
 # ---------------------------------------------------------------------------
 hr
-say "用例 1/11  dsh --version（超时 ${T_VERSION}s）"
+say "用例 1/13  dsh --version（超时 ${T_VERSION}s）"
 out="$(run_to $T_VERSION "$NODE" "$CLI" --version 2>&1 | tail -1)"
 rc=$?
 if [ $rc -eq 124 ]; then
   record "dsh --version" TIMEOUT ">${T_VERSION}s 未返回"
-elif [ "$out" = "0.1.5-rc.2" ]; then
-  record "dsh --version" PASS "输出 $out"
+elif [ "$out" = "$EXPECTED_DSH_VER" ]; then
+  record "dsh --version" PASS "输出 $out（与 setup 锁定版本一致）"
 else
   record "dsh --version" FAIL "输出=$out rc=$rc"
 fi
@@ -131,7 +185,7 @@ fi
 # 用例 2：dsh --help 且品牌已替换
 # ---------------------------------------------------------------------------
 hr
-say "用例 2/11  dsh --help（超时 ${T_HELP}s）+ 品牌检查"
+say "用例 2/13  dsh --help（超时 ${T_HELP}s）+ 品牌检查"
 help_out="$(run_to $T_HELP "$NODE" "$CLI" --help 2>&1)"
 rc=$?
 if [ $rc -eq 124 ]; then
@@ -155,7 +209,7 @@ fi
 # 以 setup 脚本的 $PeerFix 为唯一数据源，逐个断言其声明的包确实落地。
 # 这样"清单写了但没装上"会在本地就炸，而不是等到 CI。
 hr
-say "用例 3/11  \$PeerFix 清单与实际安装一致性（超时 ${T_ASSET}s）"
+say "用例 3/13  \$PeerFix 清单与实际安装一致性（超时 ${T_ASSET}s）"
 if [ "$QUICK" = "1" ]; then
   record "peer 清单一致性" SKIP "--quick 跳过"
 else
@@ -191,9 +245,11 @@ fi
 # 用例 4：补丁基线校验（dsh_patch_compat_check.py）
 # ---------------------------------------------------------------------------
 hr
-say "用例 4/11  补丁基线校验（超时 ${T_PATCHCHECK}s）"
+say "用例 4/13  补丁基线校验（超时 ${T_PATCHCHECK}s）"
 pc_out="$(run_to $T_PATCHCHECK python scripts/dsh_patch_compat_check.py \
-          --patch "brand-patch/@deepseek-ai" --base 0.1.5-rc.2 --target 0.1.5-rc.2 2>&1)"
+          --patch "brand-patch/@deepseek-ai" \
+          --base "$EXPECTED_DSH_VER" --target "$EXPECTED_DSH_VER" --expect-base "$EXPECTED_DSH_VER" \
+          --cache "$WORK_DIR/patch-check-cache" 2>&1)"
 rc=$?
 if [ $rc -eq 124 ]; then
   record "补丁基线校验" TIMEOUT ">${T_PATCHCHECK}s"
@@ -211,7 +267,7 @@ fi
 # 用例 5：headless（CLI）模式可启动到模型派发阶段
 # ---------------------------------------------------------------------------
 hr
-say "用例 5/11  headless CLI 模式（超时 ${T_HEADLESS}s）"
+say "用例 5/13  headless CLI 模式（超时 ${T_HEADLESS}s）"
 if [ "$QUICK" = "1" ]; then
   record "headless CLI 模式" SKIP "--quick 跳过"
 else
@@ -241,7 +297,7 @@ fi
 # 测的是 dsh 本身能跑 headless，而不是"启动器的 CLI 模式可用"。
 # 这个用例转而检查**启动器的调用路径本身**，堵住该盲区。
 hr
-say "用例 6/11  启动器 CLI 分支传参（静态检查）"
+say "用例 6/13  启动器 CLI 分支传参（静态检查）"
 LAUNCH_PS1="scripts/launch-windows.ps1"
 if [ ! -f "$LAUNCH_PS1" ]; then
   record "启动器 CLI 传参" FAIL "找不到 $LAUNCH_PS1"
@@ -292,27 +348,43 @@ fi
 #   * CLI 侧（--version / --help / headless）完全不加载浏览器端 bundle，自然全绿。
 # 所以必须**真的把模块求值一次**，让它自己跑出错误。
 hr
-say "用例 7/11  brand-patch 浏览器端模块可求值（超时 ${T_PATCHCHECK}s）"
-PERM_JS="brand-patch/@deepseek-ai/dsh-client-ui-permission-presets/lib/client.js"
+say "用例 7/13  brand-patch 浏览器端模块可求值（超时 ${T_PATCHCHECK}s）"
 EVAL_TOOL=".patch-tools/eval-client-module.mjs"
-if [ ! -f "$PERM_JS" ]; then
-  record "补丁浏览器端可求值" FAIL "找不到 $PERM_JS"
-elif [ ! -f "$EVAL_TOOL" ]; then
+if [ ! -f "$EVAL_TOOL" ]; then
   record "补丁浏览器端可求值" FAIL "找不到求值工具 $EVAL_TOOL"
 else
-  ev_out="$(run_to "$T_PATCHCHECK" "$NODE" "$EVAL_TOOL" "$PERM_JS" 2>&1)"
-  rc=$?
-  printf '%s\n' "$ev_out" >> "$LOG"
-  if [ $rc -eq 124 ]; then
-    record "补丁浏览器端可求值" TIMEOUT ">${T_PATCHCHECK}s 未返回"
-  elif [ $rc -eq 0 ] && printf '%s' "$ev_out" | grep -q '^PASS'; then
-    record "补丁浏览器端可求值" PASS "$(printf '%s' "$ev_out" | grep '^PASS' | head -1)"
-  elif [ $rc -eq 0 ] && printf '%s' "$ev_out" | grep -q '^SKIP'; then
-    # 替身 ctx 能力不足：不属于补丁缺陷，按 SKIP 记账（不伪装成 PASS）
-    record "补丁浏览器端可求值" SKIP "$(printf '%s' "$ev_out" | grep '^SKIP' | head -1)"
+  # 遍历全部浏览器端补丁模块（不再只查 permission-presets 一个）；
+  # brand-patch 重建后 client.js 数量可能变化，这里以实际文件为准。
+  mapfile -t CLIENT_MODS < <(find brand-patch/@deepseek-ai -type f -path '*/lib/client.js' 2>/dev/null | sort)
+  if [ "${#CLIENT_MODS[@]}" -eq 0 ]; then
+    record "补丁浏览器端可求值" FAIL "brand-patch 下未检出任何 client.js"
   else
-    errline="$(printf '%s' "$ev_out" | grep -E 'ReferenceError|SyntaxError|FAIL' | head -1)"
-    record "补丁浏览器端可求值" FAIL "${errline:-rc=$rc 未通过}"
+    n_pass=0; n_skip=0; n_fail=0; n_timeout=0
+    for mod in "${CLIENT_MODS[@]}"; do
+      ev_out="$(run_to "$T_PATCHCHECK" "$NODE" "$EVAL_TOOL" "$mod" 2>&1)"
+      rc=$?
+      printf -- '--- %s (rc=%s) ---\n%s\n' "$mod" "$rc" "$ev_out" >> "$LOG"
+      if [ $rc -eq 124 ]; then
+        n_timeout=$((n_timeout+1))
+      elif [ $rc -eq 0 ] && printf '%s' "$ev_out" | grep -q '^PASS'; then
+        n_pass=$((n_pass+1))
+      elif [ $rc -eq 0 ] && printf '%s' "$ev_out" | grep -q '^SKIP'; then
+        # 替身 ctx 能力不足：不属于补丁缺陷，按 SKIP 记账（不伪装成 PASS）
+        n_skip=$((n_skip+1))
+      else
+        n_fail=$((n_fail+1))
+        errline="$(printf '%s' "$ev_out" | grep -E 'ReferenceError|SyntaxError|FAIL' | head -1)"
+        printf 'FAIL %s: %s\n' "$mod" "${errline:-rc=$rc}" >> "$LOG"
+      fi
+    done
+    # TIMEOUT 属于真问题，与 FAIL 合并计入失败
+    n_fail=$((n_fail+n_timeout))
+    detail="${#CLIENT_MODS[@]} 个模块：PASS $n_pass / SKIP $n_skip / FAIL $n_fail"
+    if [ "$n_fail" -eq 0 ]; then
+      record "补丁浏览器端可求值" PASS "$detail"
+    else
+      record "补丁浏览器端可求值" FAIL "$detail（明细见 $LOG）"
+    fi
   fi
 fi
 
@@ -320,7 +392,7 @@ fi
 # 用例 8：web 服务能真正起来并返回 200
 # ---------------------------------------------------------------------------
 hr
-say "用例 8/11  web 服务启动与 HTTP 响应（启动超时 ${T_WEB_BOOT}s）"
+say "用例 8/13  web 服务启动与 HTTP 响应（启动超时 ${T_WEB_BOOT}s）"
 if [ "$QUICK" = "1" ]; then
   record "web 服务 HTTP" SKIP "--quick 跳过"
 else
@@ -423,7 +495,7 @@ fi
 #   2) 都不再残留「交互式 TUI / /help / /exit」等已失效的旧文案
 #   3) 都用上游术语 task 表述（文案对齐）
 hr
-say "用例 9/11 启动器 CLI 语义与文案一致（Windows + Linux）"
+say "用例 9/13 启动器 CLI 语义与文案一致（Windows + Linux）"
 
 # 【为什么 pair 里不再带第三个字段】
 # 第三个字段原本是「启动器调用 dsh 时用的包装函数名」（Windows 是 Invoke-Dsh），
@@ -491,34 +563,97 @@ done
 #     + FullyQualifiedErrorId : NativeCommandError
 # **而实际上任务成功了**——答案就打在终端里，只是被红字盖住。
 # 根因：headless 把推理过程写 stderr，PowerShell 原生管道把它当错误流渲染。
-# 这个用例做**行为验证**（不是静态检查）：真实跑一个 headless 任务，
-# 断言 stdout 有内容、stderr 有内容、且**两者不重叠**。
+#
+# 【为什么改为离线 Mock】旧版靠"有没有 API Key"碰运气：无 Key 时停在
+# NO_ADAPTER，只能记 SKIP —— 双流分离这个核心行为从未被真正验证。
+# 现在用 .patch-tools/mock-llm-server.mjs（零外网依赖）发出可识别的两段流：
+#   delta.reasoning_content = "mock-smoke-reasoning-step" → 必须只在 stderr
+#   delta.content          = "收到"                      → 必须只在 stdout
+# 全量跑测下任何前置缺失 / 校验不满足一律 FAIL，绝不回退 SKIP。
 hr
-say "用例 10/11  CLI 双流分离（行为验证：答案在 stdout，推理在 stderr）"
-if [ ! -x "$NODE" ] || [ ! -f "$CLI" ]; then
-  record "CLI 双流分离" SKIP "找不到便携 node 或 dsh 入口"
+say "用例 10/13  CLI 双流分离（离线 Mock LLM：答案 stdout / 推理 stderr）"
+if [ "$QUICK" = "1" ]; then
+  record "CLI 双流分离" SKIP "--quick 跳过"
+elif [ ! -f ".patch-tools/mock-llm-server.mjs" ]; then
+  record "CLI 双流分离" FAIL "缺失 .patch-tools/mock-llm-server.mjs，无法离线验证双流"
 else
-  _so="$(mktemp)"; _se="$(mktemp)"
-  # 用隔离的 DSH_HOME，避免污染真实配置
-  DSH_HOME="$DSH_HOME_TEST" timeout "$T_HEADLESS" \
-    "$NODE" "$CLI" --profile headless "只回复两个字：收到" \
-    >"$_so" 2>"$_se" </dev/null
-  _rc=$?
-  _sosz=$(wc -c <"$_so" | tr -d ' ')
-  _sesz=$(wc -c <"$_se" | tr -d ' ')
-  # stderr 里出现 reasoning，说明推理流确实走 stderr（这是上游的设计）
-  _has_reason="否"
-  grep -qi 'reasoning' "$_se" 2>/dev/null && _has_reason="是"
-  if [ "$_sosz" -gt 0 ] && [ "$_sesz" -gt 0 ] && [ "$_has_reason" = "是" ]; then
-    record "CLI 双流分离" PASS "stdout ${_sosz}B(答案) / stderr ${_sesz}B(推理)，两流未混"
-  elif [ "$_rc" -eq 0 ] && [ "$_sosz" -gt 0 ]; then
-    record "CLI 双流分离" PASS "stdout ${_sosz}B / stderr ${_sesz}B（未检测到 reasoning，可能模型未配）"
-  elif grep -q 'NO_ADAPTER' "$_se" 2>/dev/null; then
-    record "CLI 双流分离" SKIP "无可用模型（NO_ADAPTER），无法验证答案流"
+  _c10="$WORK_DIR/case10-mock"
+  rm -rf "$_c10"; mkdir -p "$_c10"
+  # 独立隔离 DSH_HOME，绝不污染真实 data/dsh
+  _mock_home="$_c10/dsh-home"; mkdir -p "$_mock_home"
+  # dsh-credentials-local 只接受 version:1 + refs 结构；旧扁平格式会被拒绝
+  printf '%s\n' 'version: 1' 'refs:' '  SMOKE_MOCK_KEY: "sk-smoke-mock-local-only"' \
+    > "$_mock_home/.credentials.yaml"
+  _port_file="$_c10/mock.port"; rm -f "$_port_file"
+  _port_file_node="$(to_node_path "$_port_file")"
+  _mock_home_node="$(to_node_path "$_mock_home")"
+  _mock_pid=""
+  "$NODE" ".patch-tools/mock-llm-server.mjs" --port-file "$_port_file_node" --max-seconds 90 \
+    </dev/null >/dev/null 2>&1 &
+  _mock_pid=$!
+  register_bg "$_mock_pid"
+  # 轮询端口文件（最多 10s），再以 /health 确认真正就绪
+  _mock_port=""
+  for i in $(seq 1 50); do
+    if [ -s "$_port_file" ]; then
+      _mock_port="$(tr -cd '0-9' < "$_port_file")"
+      case "$_mock_port" in ''|0) _mock_port="";; esac
+    fi
+    [ -n "$_mock_port" ] && break
+    sleep 0.2
+  done
+  if [ -z "$_mock_port" ]; then
+    record "CLI 双流分离" FAIL "Mock Server 10s 内未写出有效端口文件"
+  elif ! curl -fsS --max-time 5 --connect-timeout 2 "http://127.0.0.1:${_mock_port}/health" >/dev/null 2>&1; then
+    record "CLI 双流分离" FAIL "Mock Server /health 未就绪（port=$_mock_port）"
   else
-    record "CLI 双流分离" FAIL "退出码 $_rc；stdout ${_sosz}B / stderr ${_sesz}B"
+    _mock_patch="$_c10/mock-pi-ai.yml"
+    # 仅临时叠加层，绝不改动 brand-patch/。CEO 架构红线：绝不重新启用已被禁用的
+    # llm-deepseek / dsh-llm-deepseek-api-key；只复用生产已挂载的 llm-pi-ai。
+    # headless profile 默认禁用 credentials，必须在同一 overlay 里恢复。
+    printf '%s\n' \
+      '- id: credentials' \
+      "  name: '@deepseek-ai/dsh-credentials-local'" \
+      '  disabled: false' \
+      '' \
+      '- id: llm-pi-ai' \
+      "  name: '@deepseek-ai/dsh-llm-pi-ai'" \
+      '  config:' \
+      '    providers:' \
+      '      deepseek:' \
+      '        api: openai-completions' \
+      "        baseURL: http://127.0.0.1:${_mock_port}/v1" \
+      '        apiKeyEnv: SMOKE_MOCK_KEY' \
+      '        reasoning: low' \
+      '        models:' \
+      '          - id: deepseek-chat' \
+      '            name: mock-smoke-deepseek-chat' \
+      '            contextWindow: 65536' \
+      '            maxTokens: 4096' \
+      '            reasoningEfforts:' \
+      '              low: "low"' > "$_mock_patch"
+    _mock_patch_node="$(to_node_path "$_mock_patch")"
+    _so="$_c10/stdout.txt"; _se="$_c10/stderr.txt"
+    DSH_HOME="$_mock_home_node" timeout "$T_HEADLESS" "$NODE" "$CLI" \
+      --profile headless --patch "$_mock_patch_node" "只回复两个字：收到" \
+      >"$_so" 2>"$_se" </dev/null
+    _rc=$?
+    _so_answer=0; _so_leak=0; _se_reason=0; _se_marker=0
+    grep -q '收到' "$_so" 2>/dev/null && _so_answer=1
+    grep -q 'mock-smoke-reasoning-step' "$_so" 2>/dev/null && _so_leak=1
+    grep -qi 'reasoning' "$_se" 2>/dev/null && _se_reason=1
+    grep -q 'mock-smoke-reasoning-step' "$_se" 2>/dev/null && _se_marker=1
+    if [ "$_rc" -eq 0 ] && [ "$_so_answer" -eq 1 ] && [ "$_so_leak" -eq 0 ] \
+       && [ "$_se_reason" -eq 1 ] && [ "$_se_marker" -eq 1 ]; then
+      record "CLI 双流分离" PASS "rc=0；stdout 含「收到」且无推理泄漏；stderr 含 reasoning + mock-smoke-reasoning-step（port $_mock_port）"
+    else
+      record "CLI 双流分离" FAIL "rc=$_rc；stdout答案=$_so_answer stdout泄漏=$_so_leak stderr推理=$_se_reason stderr标记=$_se_marker（port $_mock_port；stderr尾: $(tail -2 "$_se" 2>/dev/null | tr '\n' ' ' | cut -c1-120)）"
+    fi
   fi
-  rm -f "$_so" "$_se"
+  # 立即停服；全局 cleanup/trap 仍有兜底（此处先注销，避免退出时误杀复用 PID）
+  kill "$_mock_pid" 2>/dev/null || true
+  wait "$_mock_pid" 2>/dev/null || true
+  unregister_bg "$_mock_pid"
 fi
 
 # ---------------------------------------------------------------------------
@@ -535,7 +670,7 @@ fi
 #   2) 菜单里不应再出现「检查更新」与「切换运行模式」（已按需求取消）
 #   3) 文档里引用的菜单号，都在 1..4 的合法范围内
 hr
-say "用例 11/11 启动器菜单结构 + 文档菜单号引用合法性"
+say "用例 11/13 启动器菜单结构 + 文档菜单号引用合法性"
 
 _menu_problems=""
 
@@ -572,6 +707,197 @@ if [ -z "$_menu_problems" ] && [ -z "$_ref_bad" ]; then
   record "菜单结构与引用" PASS "两启动器四项齐全、无残留已取消项、文档菜单号均在 1..4"
 else
   record "菜单结构与引用" FAIL "${_menu_problems}${_ref_bad}"
+fi
+
+# ---------------------------------------------------------------------------
+# 用例 12：Start-Web 必须双流分离、实时回显（回归：GitHub Issue #5）
+# ---------------------------------------------------------------------------
+# 【背景】Win11 下选 [1] 启动 Web 界面，控制台打印提示与「按 Ctrl+C 停止服务」
+# 后光标停在空白行，不显示带 token 的 dsh web: URL，也不报错退出；Ubuntu 正常。
+# 根因：PS 5.1 在 $ErrorActionPreference='Stop' 下对 PS 函数加 2>>$ErrLog，
+# 会把子进程 stderr 每行包装成 RemoteException(NativeCommandError) 并终止管道，
+# URL 行被吞掉、err.log 写成 0 字节。这里静态断言，堵死回退到旧写法的可能。
+hr
+say "用例 12/13  启动器 Web 分支双流实时输出（静态检查）"
+WEB_PS1="scripts/launch-windows.ps1"
+if [ ! -f "$WEB_PS1" ]; then
+  record "启动器 Web 双流输出" FAIL "找不到 $WEB_PS1"
+else
+  web_body="$(sed -n '/^function Start-Web/,/^function /p' "$WEB_PS1" | sed '$d')"
+  if [ -z "$web_body" ]; then
+    record "启动器 Web 双流输出" FAIL "未能从 $WEB_PS1 解析出 Start-Web 函数体"
+  else
+    # 剥掉注释与纯输出行，只留可执行行：避免注释里解释旧写法造成误判
+    web_exec="$(printf '%s\n' "$web_body" \
+      | grep -vE '^[[:space:]]*#' \
+      | grep -vE '^[[:space:]]*(echo|Write-Host|Write-Step|Write-WarnMsg|printf)\b')"
+    web_problems=""
+    # 1) 禁止旧的 2>> + 管道回显写法（Issue #5 根因）
+    if grep -qE 'Tee-Object|2>>[[:space:]]*\$[A-Za-z]' <<< "$web_exec"; then
+      web_problems="${web_problems}残留 2>>/Tee-Object 旧管道写法（Issue #5 根因）;"
+    fi
+    # 2) 必须 .NET Process 双流分离 + 实时落盘
+    grep -q 'ProcessStartInfo' <<< "$web_exec" \
+      || web_problems="${web_problems}未使用 ProcessStartInfo;"
+    grep -q 'RedirectStandardOutput' <<< "$web_exec" \
+      || web_problems="${web_problems}未重定向 stdout;"
+    grep -q 'RedirectStandardError' <<< "$web_exec" \
+      || web_problems="${web_problems}未重定向 stderr;"
+    grep -q 'AutoFlush' <<< "$web_exec" \
+      || web_problems="${web_problems}日志未设 AutoFlush（无法实时落盘）;"
+    # 3) 必须保留上游参数
+    grep -qE -- '--host[[:space:]]+0\.0\.0\.0' <<< "$web_exec" \
+      || web_problems="${web_problems}未绑定 --host 0.0.0.0;"
+    grep -q -- '--no-open' <<< "$web_exec" \
+      || web_problems="${web_problems}未传 --no-open;"
+    if [ -z "$web_problems" ]; then
+      record "启动器 Web 双流输出" PASS ".NET Process 双流分离 + AutoFlush 实时落盘 + 保留 --host 0.0.0.0 --no-open"
+    else
+      record "启动器 Web 双流输出" FAIL "$web_problems"
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 用例 13：局域网访问与信任围栏 E2E（GitHub Issue #4 防回归）
+# ---------------------------------------------------------------------------
+# 【背景】Issue #4：局域网浏览器经 --trusted-host / 自动派生的网卡 IP 访问时，
+# 必须完成 token→非 Secure Cookie→RPC 的整条链路；同时 Host 围栏要挡住
+# 未授权域名/IP，会话围栏要挡住无 Cookie 请求。这里用真实 HTTP 请求做正负对照，
+# 而不是只看启动器有没有把 --trusted-host 透传出去。
+#
+# 【实测校正】网关 remoteRequest() 要求 RPC envelope 的 payload 恰好是
+# 一个 plain-object args 字段；传 [] 会得到 ok:false /
+# "Remote payload must contain exactly one plain-object args field"。
+# 故用 {"args":{}}（settings/describe 是无参方法），响应才含 ok:true 与 namespaces。
+post_describe() {
+  local host="$1" origin="$2" cookie="$3" prefix="$4" code
+  local -a args=(-sS -D "$(to_node_path "${prefix}.hdr")" -o "$(to_node_path "${prefix}.body")" \
+                 -w '%{http_code}' --max-time 15 --connect-timeout 5 \
+                 -H "Host: $host" -H "Origin: $origin" -H 'Content-Type: application/json')
+  [ -n "$cookie" ] && args+=(-H "Cookie: $cookie")
+  args+=(--data '{"type":"client-request","rpcId":"smoke-lan-1","method":"settings/describe","payload":{"args":{}}}' \
+         "http://127.0.0.1:3098/api/settings/describe")
+  : > "${prefix}.hdr"; : > "${prefix}.body"
+  code="$(curl "${args[@]}" 2>/dev/null)"
+  printf '%s' "$code" | tr -cd '0-9'
+}
+
+hr
+say "用例 13/13  局域网访问与信任围栏 E2E（GitHub Issue #4 防回归）"
+if [ "$QUICK" = "1" ]; then
+  record "LAN 信任围栏 E2E" SKIP "--quick 跳过"
+else
+  _c13="$WORK_DIR/case13-lan"
+  rm -rf "$_c13"; mkdir -p "$_c13"
+  # 独立 DSH_HOME，绝不污染真实 data/dsh
+  _lan_home="$_c13/dsh-home"; mkdir -p "$_lan_home"
+  _lan_home_node="$(to_node_path "$_lan_home")"
+  LANLOG="$_c13/web.log"; : > "$LANLOG"
+  # 直接拉起 node.exe（不外包多层 shell timeout），PID 登记到全局 cleanup/trap
+  DSH_HOME="$_lan_home_node" "$NODE" "$CLI" web --port 3098 --host 0.0.0.0 --no-open \
+    --trusted-host 198.51.100.42 >"$LANLOG" 2>&1 </dev/null &
+  _lan_pid=$!
+  register_bg "$_lan_pid"
+  _lan_booted=0
+  for i in $(seq 1 $((T_WEB_BOOT/2))); do
+    sleep 2
+    if grep -q 'dsh web:' "$LANLOG" 2>/dev/null; then _lan_booted=1; break; fi
+  done
+
+  if [ "$_lan_booted" -ne 1 ]; then
+    record "LAN 信任围栏 E2E" FAIL "3098 端口 ${T_WEB_BOOT}s 内未打印 dsh web: URL（日志: $(tail -2 "$LANLOG" 2>/dev/null | tr '\n' ' ' | cut -c1-160)）"
+  else
+    _main_url="$(grep -oE 'http://127\.0\.0\.1:3098/\?token=[A-Za-z0-9_-]+' "$LANLOG" | head -1)"
+    _lan_url="$(grep -oE '\(LAN: http://[0-9.]+:3098/\?token=[A-Za-z0-9_-]+\)' "$LANLOG" | head -1)"
+    _lan_ip="$(grep -oE 'LAN: http://[0-9.]+:3098' "$LANLOG" | head -1 | sed -E 's#^LAN: http://([0-9.]+):3098$#\1#')"
+    _tok="$(printf '%s' "$_main_url" | sed -E 's#.*token=##')"
+    _bad=""
+
+    # 主 URL（以及存在时的 LAN URL）必须携带启动 token
+    printf '%s' "$_main_url" | grep -Fq 'http://127.0.0.1:3098/?token=' || _bad="${_bad}主URL缺token;"
+    [ -n "$_tok" ] || _bad="${_bad}无法提取token;"
+    if [ -n "$_lan_url" ]; then
+      printf '%s' "$_lan_url" | grep -Fq '?token=' || _bad="${_bad}LAN URL缺token;"
+    fi
+
+    # 正对照 1：--trusted-host 198.51.100.42 → 303 + 非 Secure Cookie → describe 200
+    _xh="$_c13/trusted.hdr"; : > "$_xh"
+    _xcode="$(curl -sS -D "$(to_node_path "$_xh")" -o /dev/null -w '%{http_code}' \
+      --max-time 15 --connect-timeout 5 -H 'Host: 198.51.100.42:3098' \
+      "http://127.0.0.1:3098/?token=$_tok" 2>/dev/null)"
+    _xcode="$(printf '%s' "$_xcode" | tr -cd '0-9')"
+    _cookie="$(sed -n 's/^[Ss]et-[Cc]ookie:[[:space:]]*\([^;]*\).*/\1/p' "$_xh" | head -1 | tr -d '\r')"
+    _secure=0
+    grep -qiE ';[[:space:]]*Secure([[:space:];]|$)' "$_xh" && _secure=1
+    [ "$_xcode" = "303" ] || _bad="${_bad}token交换=$_xcode(期望303);"
+    [ -n "$_cookie" ] || _bad="${_bad}响应缺Set-Cookie;"
+    [ "$_secure" -eq 0 ] || _bad="${_bad}HTTP会话Cookie带Secure属性;"
+    _dc="$(post_describe '198.51.100.42:3098' 'http://198.51.100.42:3098' "$_cookie" "$_c13/ok-trusted")"
+    [ "$_dc" = "200" ] || _bad="${_bad}describe=$_dc(期望200);"
+    grep -q '"ok":true' "$_c13/ok-trusted.body" 2>/dev/null || _bad="${_bad}describe响应缺ok:true;"
+    grep -q '"namespaces"' "$_c13/ok-trusted.body" 2>/dev/null || _bad="${_bad}describe响应缺namespaces;"
+
+    # 正对照 2：日志给出真实 LAN IP 时，验证 resolveLanTrustedHosts() 自动派生信任
+    if [ -n "$_lan_ip" ]; then
+      _lh="$_c13/lan.hdr"; : > "$_lh"
+      _lc="$(curl -sS -D "$(to_node_path "$_lh")" -o /dev/null -w '%{http_code}' \
+        --max-time 15 --connect-timeout 5 -H "Host: $_lan_ip:3098" \
+        "http://127.0.0.1:3098/?token=$_tok" 2>/dev/null)"
+      _lc="$(printf '%s' "$_lc" | tr -cd '0-9')"
+      _lcookie="$(sed -n 's/^[Ss]et-[Cc]ookie:[[:space:]]*\([^;]*\).*/\1/p' "$_lh" | head -1 | tr -d '\r')"
+      _lsecure=0
+      grep -qiE ';[[:space:]]*Secure([[:space:];]|$)' "$_lh" && _lsecure=1
+      [ "$_lc" = "303" ] || _bad="${_bad}LAN token交换=$_lc(期望303);"
+      [ -n "$_lcookie" ] || _bad="${_bad}LAN响应缺Set-Cookie;"
+      [ "$_lsecure" -eq 0 ] || _bad="${_bad}LAN Cookie带Secure属性;"
+      _ldc="$(post_describe "$_lan_ip:3098" "http://$_lan_ip:3098" "$_lcookie" "$_c13/ok-lan")"
+      [ "$_ldc" = "200" ] || _bad="${_bad}LAN describe=$_ldc(期望200);"
+      grep -q '"ok":true' "$_c13/ok-lan.body" 2>/dev/null || _bad="${_bad}LAN响应缺ok:true;"
+      grep -q '"namespaces"' "$_c13/ok-lan.body" 2>/dev/null || _bad="${_bad}LAN响应缺namespaces;"
+    fi
+
+    # 负对照：三条必须全部拦截（无 Cookie 401 / 伪造域名 403 / 未授权 IP 403）
+    _n1="$(post_describe '198.51.100.42:3098' 'http://198.51.100.42:3098' '' "$_c13/neg-nocookie")"
+    _n2="$(post_describe 'evil.example:3098' 'http://evil.example:3098' "$_cookie" "$_c13/neg-evil")"
+    _n3="$(post_describe '198.51.100.99:3098' 'http://198.51.100.99:3098' "$_cookie" "$_c13/neg-unauth-ip")"
+    [ "$_n1" = "401" ] || _bad="${_bad}无Cookie未拦截=$_n1(期望401);"
+    [ "$_n2" = "403" ] || _bad="${_bad}伪造Host未拦截=$_n2(期望403);"
+    [ "$_n3" = "403" ] || _bad="${_bad}未授权IP未拦截=$_n3(期望403);"
+
+    # 启动器静态防回归：--trusted-host 必须一路透传到两个平台
+    if ! grep -q 'Get-TrustedHosts' scripts/launch-windows.ps1 2>/dev/null; then
+      _bad="${_bad}launch-windows.ps1 缺 Get-TrustedHosts;"
+    fi
+    if ! grep -q -- '--trusted-host' scripts/launch-windows.ps1 2>/dev/null; then
+      _bad="${_bad}launch-windows.ps1 缺 --trusted-host 透传;"
+    fi
+    if ! grep -q 'get_trusted_hosts' launch.sh 2>/dev/null; then
+      _bad="${_bad}launch.sh 缺 get_trusted_hosts;"
+    fi
+    if ! grep -q -- '--trusted-host' launch.sh 2>/dev/null; then
+      _bad="${_bad}launch.sh 缺 --trusted-host 透传;"
+    fi
+
+    # 先停服再复验端口释放，最后统一记账
+    kill "$_lan_pid" 2>/dev/null || true
+    wait "$_lan_pid" 2>/dev/null || true
+    unregister_bg "$_lan_pid"
+    _still="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 --connect-timeout 1 \
+      "http://127.0.0.1:3098/" 2>/dev/null)"
+    _still="$(printf '%s' "$_still" | tr -cd '0-9')"
+    [ "$_still" = "000" ] || _bad="${_bad}3098 端口未释放($_still);"
+
+    if [ -z "$_bad" ]; then
+      record "LAN 信任围栏 E2E" PASS "303+非Secure Cookie 正对照(198.51.100.42${_lan_ip:+, $_lan_ip})、describe ok:true/namespaces、401/403/403 负对照、启动器透传、3098 已释放"
+    else
+      record "LAN 信任围栏 E2E" FAIL "$_bad"
+    fi
+  fi
+  # 服务未启动时也要收尸 + 注销
+  kill "$_lan_pid" 2>/dev/null || true
+  wait "$_lan_pid" 2>/dev/null || true
+  unregister_bg "$_lan_pid"
 fi
 
 # ---------------------------------------------------------------------------

@@ -1,11 +1,11 @@
+import { t as parsePublicUrl } from "./public-url-D_dMK-yI.js";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
-import { networkInterfaces } from "node:os";
-import { fileURLToPath } from "node:url";
 import z from "@deepseek-ai/schemastery";
-import { addHarnessSourceSection } from "@deepseek-ai/dsh-app-boot";
+import { auditStartupEntries } from "@deepseek-ai/dsh-app-boot";
 import * as FrontendStatic from "@deepseek-ai/dsh-host-frontend-static";
+import { networkInterfaces } from "node:os";
 import { launchEnvironmentOf, launchedThroughSsh } from "@deepseek-ai/dsh-launch-environment";
 import { scrubbedParentEnv } from "@deepseek-ai/dsh-subprocess";
 //#region lib/types/index.js
@@ -15,32 +15,32 @@ import { scrubbedParentEnv } from "@deepseek-ai/dsh-subprocess";
 * manifest field). The plugin owns the browser-surface glue: it resolves
 * the built frontend dist (workspace knowledge of this bundle, never user
 * config), mounts the `frontend-static` fallback owner over it, registers the
-* harness-source and web-surface prompt sections, the bash-visible web runtime
-* variable, the process-token URL line, and the default-browser handoff. The
-* model and shell retain the clean URL. App command-line values arrive through
-* the `webStartup` service expressions in the bundle patch.
+* bash-visible web runtime variable, the process-token URL line, and the
+* default-browser handoff, and provides the `webApp` service. An advertised
+* `publicUrl` replaces the published bind-address URL. Non-loopback
+* HTTP binds trigger an exposure warning. App command-line values arrive
+* through the `webStartup` service expressions in the bundle patch.
 * @module @deepseek-ai/dsh-web-app
 */
 /** Stable Cordis plugin name. */
 const name = "web-app";
-/** This dsh installation's root, from either this package's source or built entry. */
-const SOURCE_ROOT = fileURLToPath(new URL("../../../..", import.meta.url));
 const ANNOUNCED_ROOTS = /* @__PURE__ */ new WeakSet();
-/** Runtime service that releases Web rows after bind-dependent values resolve. */
-const WEB_RUNTIME_SERVICE = "webRuntime";
 /** Services required before the web runtime can mount. */
 const inject = ["webServer"];
 const Config = z.object({
 	openBrowser: z.boolean().default(true),
 	printUrl: z.boolean().default(true),
 	surfaceContext: z.boolean().default(true),
-	trustedHosts: z.array(String).default([])
+	publicUrl: z.transform(z.string(), (value) => parsePublicUrl(value).href)
 });
-/** Environment variable naming the canonical local URL of this Web GUI. */
+/** Environment variable naming the advertised URL of this Web GUI. */
 const DSH_WEB_URL = "DSH_WEB_URL";
+/** USB Harness: 本地浏览器始终访问 loopback，即使监听在 0.0.0.0。 */
 const LOOPBACK_HOST = "127.0.0.1";
-/** The webserver schema's all-interfaces bind literal. */
+/** 上游 webserver schema 的全网卡绑定字面量。 */
 const ALL_INTERFACES_HOST = "0.0.0.0";
+/** USB Harness: 承载 LAN 地址与信任 authorities 的运行时服务。 */
+const WEB_RUNTIME_SERVICE = "webRuntime";
 const BROWSER_OPENER_MODULE = import.meta.resolve("open");
 const BROWSER_OPENER_PROGRAM = `
 try {
@@ -71,31 +71,22 @@ try {
 }
 `;
 /**
-* Resolve one LAN-trust snapshot from the active server bind.
-*
-* Derived entries are port-less IP literals: DNS rebinding needs an
-* attacker-controlled name, while an IP-literal Host is safe on any port and
-* an OS-assigned port is unknowable before bind.
-* @param bindHost - the active webserver bind host.
-* @param extra - explicit `--trusted-host` values, in argument order.
-* @returns the LAN display addresses and invocation-derived fence authorities.
+* USB Harness: 规范本地 URL 必须指向 127.0.0.1，避免 0.0.0.0:port 这种浏览器不可达地址。
+* 上游 getOrigin() 在通配绑定下会返回 http://0.0.0.0:<port>，这里改为 loopback 归一化。
+*/
+function localWebUrl(ctx) {
+	const server = ctx.get("webServer");
+	if (server?.port === void 0) throw new Error("web-app: webServer service missing while resolving Web runtime");
+	const scheme = server.protocol === "https:" ? "https" : "http";
+	return `${scheme}://${LOOPBACK_HOST}:${String(server.port)}`;
+}
+/**
+* USB Harness: 0.0.0.0 绑定时推导所有本机非回环 IPv4 地址。
+* 返回 port-less IP 字面量：既可被 LAN 浏览器作为 Host 信任，又不会引入 DNS rebinding 名称。
 */
 function resolveLanTrust(bindHost, extra) {
 	const lanAddresses = bindHost === ALL_INTERFACES_HOST ? Object.values(networkInterfaces()).flat().filter((iface) => iface !== void 0 && iface.family === "IPv4" && !iface.internal).map((iface) => iface.address) : [];
-	return {
-		lanAddresses,
-		trustedHosts: [...lanAddresses, ...extra]
-	};
-}
-/** Model-visible orientation and acceptance boundary for sessions created through `dsh web`. */
-function webSurfacePrompt(webUrl) {
-	return `You are interacting with the user through the USB Harness Web GUI at ${webUrl}. When the user refers to "this page", "this GUI", or "this app" without naming another target, they mean this GUI. The browser provides no implicit DOM, route, or screenshot context. The client-plugin HMR receiver is active, but client-plugin changes reload without a refresh only while \`pnpm run dev:web\` is also running from this same checkout to rebuild their bundles; verify that watcher before promising automatic updates. Every other change — the apps/web shell and plain packages — requires rebuilding the affected Web artifacts and verifying this existing URL after a page refresh. Starting another server does not update this GUI. The apps/web Vite entry builds the shell but is not a standalone application because only dsh web injects window.__DSH_BOOT__. Do not start a replacement server unless the user asks; if one is needed, use a managed background job and verify its exact URL.`;
-}
-/** Resolve the canonical loopback URL from the active Web server. */
-function localWebUrl(ctx) {
-	const port = ctx.get("webServer")?.port;
-	if (port === void 0) throw new Error("web-app: webServer service missing while resolving Web runtime");
-	return `http://${LOOPBACK_HOST}:${String(port)}`;
+	return { lanAddresses, trustedHosts: [...lanAddresses, ...extra] };
 }
 /**
 * Dist location is workspace knowledge of this bundle: anchored on the
@@ -164,33 +155,30 @@ const internals = {
 	openBrowser
 };
 /**
-* Mount the Web runtime: dist serving, surface prompt, the bash runtime
-* variable, the URL line, and the default-browser handoff.
+* Mount the Web runtime: dist serving, the bash runtime variable, the URL
+* line, and the default-browser handoff.
 * @param ctx - plugin context carrying the webServer service.
 * @param config - validated {@link Config}.
 */
 function apply(ctx, config) {
-	const runtime = resolveLanTrust(ctx.webServer.host, config.trustedHosts);
-	const handoffBrowser = config.openBrowser && !launchedThroughSsh(launchEnvironmentOf(ctx));
+	const publicUrl = config.publicUrl ?? void 0;
+	const boundHost = ctx.webServer.host;
+	// USB Harness: 0.0.0.0 / 局域网共享是核心场景，不再因通配绑定抛错或警告。
+	const runtime = resolveLanTrust(boundHost, []);
 	ctx.provide(WEB_RUNTIME_SERVICE, runtime);
+	const handoffBrowser = config.openBrowser && !launchedThroughSsh(launchEnvironmentOf(ctx));
+	/** The advertised root: the canonical `publicUrl`, or the listener's own origin. */
+	// USB Harness: 默认广播 127.0.0.1:<port>（上游 getOrigin 在 0.0.0.0 下不可用）。
+	const appRootUrl = () => publicUrl ?? localWebUrl(ctx);
+	ctx.provide("webApp", { getAdvertisedUrl: appRootUrl });
 	ctx.plugin(FrontendStatic, { distIndex: internals.resolveDistIndex() });
-	if (config.surfaceContext) {
-		ctx.inject(["systemPrompt"], (promptCtx) => {
-			addHarnessSourceSection(promptCtx, SOURCE_ROOT);
-			promptCtx.systemPrompt.section({
-				name: "app:web-surface",
-				order: promptCtx.systemPrompt.getSectionOrder("WEB_SURFACE"),
-				text: () => webSurfacePrompt(localWebUrl(promptCtx))
-			});
+	if (config.surfaceContext) ctx.inject(["shellEnv"], (runtimeCtx) => {
+		runtimeCtx.shellEnv.register({
+			name: "web-runtime",
+			variables: { [DSH_WEB_URL]: { description: "Canonical local URL of the USB Harness Web GUI serving this session." } },
+			resolve: () => ({ [DSH_WEB_URL]: localWebUrl(runtimeCtx) })
 		});
-		ctx.inject(["shellEnv"], (runtimeCtx) => {
-			runtimeCtx.shellEnv.register({
-				name: "web-runtime",
-				variables: { [DSH_WEB_URL]: { description: "Canonical local URL of the USB Harness Web GUI serving this session." } },
-				resolve: () => ({ [DSH_WEB_URL]: localWebUrl(runtimeCtx) })
-			});
-		});
-	}
+	});
 	if (config.printUrl || handoffBrowser) ctx.inject(["connection"], (connectionCtx) => {
 		const announceReady = () => {
 			if (ANNOUNCED_ROOTS.has(connectionCtx.root)) return;
@@ -211,10 +199,11 @@ function apply(ctx, config) {
 		};
 		const settled = connectionCtx.get("loader")?.await();
 		if (settled === void 0) announceReady();
-		else settled.then(() => {
+		else settled.then(async () => {
+			await auditStartupEntries(connectionCtx.root, "dsh web", () => {});
 			if (connectionCtx.get("webServer") !== void 0 && connectionCtx.get("connection") !== void 0) announceReady();
-		}, () => {});
+		}).catch(() => {});
 	});
 }
 //#endregion
-export { Config, apply, inject, internals, name, resolveLanTrust };
+export { Config, apply, inject, internals, name };

@@ -4,7 +4,11 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="DSH" />
+    <link rel="icon" type="image/svg+xml" href="/favicon-dark.svg" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" media="(prefers-color-scheme: light)" />
     <script>
       // USB Harness: 兼容非安全上下文（如通过局域网 IP 访问）下 crypto.randomUUID 不可用。
       // 用始终可用的 getRandomValues 实现 RFC4122 v4 兜底，避免 "crypto.randomUUID is not a function"。
@@ -21,10 +25,10 @@
       }
     </script>
     <title>USB Harness</title>
-    <script type="module" crossorigin src="/assets/index-BKQ_L1z6.js"></script>
-    <link rel="modulepreload" crossorigin href="/assets/vendor-CCJJTK99.js">
-    <link rel="stylesheet" crossorigin href="/assets/vendor-BNsW4eBh.css">
-    <link rel="stylesheet" crossorigin href="/assets/index-DPX2bQLO.css">
+    <script type="module" crossorigin src="/assets/index-Ciz7DZxv.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/vendor-BUMdD3V7.js">
+    <link rel="stylesheet" crossorigin href="/assets/vendor-DV2921Zo.css">
+    <link rel="stylesheet" crossorigin href="/assets/index-CSAdOBx6.css">
   </head>
   <body>
     <div id="root"></div>

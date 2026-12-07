@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50" viewBox="0 0 50 50" fill="none" role="img" aria-label="USB Harness">
+  <title>USB Harness</title>
+  <style>
+    .usb-mark { fill: #111827; stroke: #111827; }
+    @media (prefers-color-scheme: dark) { .usb-mark { fill: #f9fafb; stroke: #f9fafb; } }
+  </style>
+  <g class="usb-mark">
+    <circle cx="25" cy="8.5" r="4.5" fill="none" stroke-width="3"/>
+    <path d="M25 13 V31" fill="none" stroke-width="3" stroke-linecap="round"/>
+    <rect x="18.5" y="24" width="13" height="9" rx="2"/>
+    <path d="M25 33 V41 M19 37 L25 41 L31 37" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -13,6 +13,82 @@
 
 ---
 
+## [0.2.2-rc.5] — 2026-12-07
+
+> **上游版本升级**：`@deepseek-ai/dsh` `0.1.5-rc.2` → `0.2.2-rc.5`（npm `dist-tags.latest`），
+> 便携 Node `22.23.2` (Jod) → `24.23.0` (Krypton)，`engines.node` 收紧为 `>=24.9.0`。
+> **破坏性变更：Node 22.x / 23.x 不再支持**，须下载含运行时的完整包，不能只替换 dsh 包。
+
+### 升级
+
+1. **版本锁定与补丁基线同步**：两个 setup 脚本版本变量改为 `0.2.2-rc.5` / `24.23.0`；
+   `brand-patch` 从上游 tarball 全量重建（18 文件 / 12 包），
+   `dsh_patch_compat_check.py --base 0.2.2-rc.5 --target 0.2.2-rc.5 --expect-base 0.2.2-rc.5`
+   判定安全 18 / 需确认 0 / 阻断 0 / 异常 0；`eval-client-module.mjs` 4/4 PASS（负对照 FAIL），
+   `node --check` 12/12 退出码 0。
+2. **peer 补齐清单重定（→ 86 项）**：放宽上限至 `max_nodes=800, depth<6` 后扫描 314 子包，
+   发现 110 个 peer，主包自动覆盖 26 个，注册表补齐 84 个（83 个 `@deepseek-ai/dsh-*` + 1 个
+   `@deepseek-ai/cordis-plugin-group@^1.1.0`），加 2 个 `ws` optional 第三方包
+   （`bufferutil@^4.0.1`、`utf-8-validate@^5.0.2`）共 86 项。
+   修正旧文档「26 个」矛盾（0.1.5-rc.2 实为 71 个注册表 peer / 77 项含第三方）。
+   全闭包 669 节点确认 `react` / `react-dom` / `@types/react` / `@cfworker/json-schema` 零声明，
+   已移出补齐清单与 CI `react 18` 断言。
+3. **补丁增删**：移除 4 个失效补丁（`dsh-app-boot/lib/index.js` 的复制回退、
+   `dsh-client-connection/lib/client.js`、`dsh-client-ui-renderer/lib/client.js`、
+   `dsh/lib/bin.js` 品牌补丁）；新增 5 个（`dsh-host-webserver/lib/index.js`、
+   `dsh/lib/bin-CwxESKe-.js`、`dsh/lib/plugin-DC80YBt4.js`、
+   `dsh-web-app/presets/cordis.patch.yml`、`dsh-web-frontend/dist/favicon-dark.svg`）。
+   `--host 0.0.0.0` 双点放行、LAN 信任、品牌与默认模型等核心定制全部保留且有 fail-loud 断言。
+
+### 优化
+
+- **原生 symlink-free 启动**：上游 `dsh-app-boot` 重构为 `profile-resolution-bootstrap.js`，
+  FAT32/exFAT 原生兼容，`profiles/node_modules/` 不再多占数百 MB 副本。
+- **冷启动更快**：Win11 实机到就绪 URL 约 **3.93 s**（0.1.5-rc.2 约 8.3 s）。
+- **新参数**：`dsh web` 新增 `--public-url <url>` / `--tls-cert <file>` / `--tls-key <file>`
+  （启动器默认不传，按需手动调用）。
+
+### 修复（GitHub Issue #5：`win11下使用无法出现web链接`）
+
+- **症状**：Win11 下选 `[1]` 启动 Web 后终端停在空白光标，不显示带 token 的 `dsh web:` 链接（Ubuntu 正常）。
+- **根因**：PowerShell 5.1 全局 `$ErrorActionPreference='Stop'` 下，旧 `Start-Web` 用
+  `2>>$ErrLog` 加 `Tee-Object` 管道接管输出，stderr 每行被包装成终止性 `RemoteException`
+  （NativeCommandError），管道中断、URL 行被吞，`dsh-web.err.log` 写成 0 B。
+- **修复**：`Start-Web` 改用 .NET `Process` + 并发 `ReadLineAsync()` 双流实时读取，
+  stdout/stderr 即时 `AutoFlush` 落盘并回显（`dsh web:` 绿色高亮、stderr 暗灰/黄可见），
+  8s/25s 启动心跳，`try/finally` 中 `taskkill /T /F` 清理子进程树释放端口。
+- **防回归**：冒烟用例 12 与 `smoke-test.yml` 补齐含负对照的断言。
+
+### 修复（GitHub Issue #4：局域网信任围栏）
+
+- **症状**：局域网设备打开设置页报「加载提供方目录失败: settings are unavailable in this browser」，
+  或裸 LAN 地址 401、带 token 的 Host 仍 403。
+- **根因**：`0.1.5-rc.2.x` 的 `trustedHosts` 为空，本机非回环 IPv4 不在信任围栏；
+  启动器打印的 `(LAN: ...)` 只是地址提示、不含 token。
+- **修复**：`--host 0.0.0.0` 时自动信任本机所有非回环 IPv4；`(LAN: ...)` 改为打印带 token 的完整地址；
+  启动器把 `config/launch.conf` 的 `trusted_hosts` 与环境变量 `DSH_TRUSTED_HOSTS` 合并去重后
+  转成可重复的 `--trusted-host` 透传（Windows `Get-TrustedHosts` / Unix `get_trusted_hosts`），
+  覆盖 VM NAT / WSL2 / 反向代理 / 主机名（mDNS）场景。
+- **防回归**：本地冒烟用例 13 与 `smoke-test.yml` 用真实 HTTP 做 2 正 3 负对照
+  （303 非 Secure + `settings/describe` 200 + 401/403/403 + 启动器透传断言）。
+
+### 验证
+
+- Win11 实机：3.93 s 打印 `dsh web: http://127.0.0.1:3080/?token=...` 与 LAN 行；
+  `token → 303 → cookie → 200` 且 `<title>USB Harness</title>`；`dsh-web.log` 169 B 含完整 URL；
+  负对照证实旧写法抛 `RemoteException` / err.log 0 B；Ctrl+C 后 3080 端口与 node 子进程零残留。
+- 冒烟：`bash .patch-tools/smoke-local.sh` 退出码 0，**全量 0 SKIP**——用例 10 用离线 Mock LLM Server
+  （生产 `llm-pi-ai` 链路，0 外网依赖）实测双流分离：stdout 为最终答案「收到」且无推理泄漏，
+  stderr 含 `reasoning` + `mock-smoke-reasoning-step`；用例 13 LAN 信任围栏 E2E 正/负对照全通过。
+- CI：`smoke-test.yml` 新增「CLI 双流分离实测（离线 Mock LLM Server）」步骤，
+  并把原 Web 探测步骤升级为 LAN 信任围栏 + `--trusted-host` 透传防回归（2 正 3 负对照）。
+- 仓库卫生：`.gitignore` 排除 `.qoder/`；新增 `SECURITY.md` 与 `.github/ISSUE_TEMPLATE/`
+  （bug_report / feature_request / config）。
+- 文档：README / COMPATIBILITY / ARCHITECTURE / DEPLOYMENT / TROUBLESHOOTING / COMMANDS /
+  RELEASE_NOTES 全量同步；新增 `docs/UPGRADE_REPORT_0.2.2-rc.5.md`；多粒度隐私扫描 0 泄露。
+
+---
+
 ## [0.1.5-rc.2.8] — 2026-09-18
 
 > **包装热修复**：不涉及上游 dsh 变更。仅一处修复：`launch.bat` 的 UTF-8 中文

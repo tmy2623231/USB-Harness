@@ -9,8 +9,8 @@ set -euo pipefail
 
 # 项目根目录 = scripts/ 的上一级
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NODE_VERSION="${NODE_VERSION:-22.23.2}"
-DSH_VERSION="${DSH_VERSION:-0.1.5-rc.2}"
+NODE_VERSION="${NODE_VERSION:-24.23.0}"
+DSH_VERSION="${DSH_VERSION:-0.2.2-rc.5}"
 
 # 平台/架构
 case "$(uname -s)" in
@@ -109,51 +109,54 @@ else
   # 再减去主包 dependencies 已自动覆盖的部分。
   # 切勿改用「扫描已安装树找解析不到的 import」的老办法——那是循环论证：
   # 没装上的包本就不在安装树里，扫不到就会误报「缺失 0 个」。
-  echo "[2.5] 补齐 dsh 缺失的 peer 依赖包（已知 71 个）..."
+  echo "[2.5] 补齐 dsh 缺失的 peer 依赖包（权威清单 86 个）..."
   PEERS=(
     # --- 仅以 peerDependencies 声明、主包未纳入依赖树的子包（版本跟随 dsh） ---
     "@deepseek-ai/dsh-agent@$DSH_VERSION" "@deepseek-ai/dsh-agent-default-model@$DSH_VERSION"
-    "@deepseek-ai/dsh-agent-presets@$DSH_VERSION" "@deepseek-ai/dsh-anonymous-user-id@$DSH_VERSION"
-    "@deepseek-ai/dsh-api-gateway@$DSH_VERSION" "@deepseek-ai/dsh-atomic-write@$DSH_VERSION"
+    "@deepseek-ai/dsh-agent-preset-registry@$DSH_VERSION" "@deepseek-ai/dsh-agent-team@$DSH_VERSION"
+    "@deepseek-ai/dsh-anonymous-user-id@$DSH_VERSION" "@deepseek-ai/dsh-api-gateway@$DSH_VERSION"
+    "@deepseek-ai/dsh-api-session-controller@$DSH_VERSION" "@deepseek-ai/dsh-api-terminal-controller@$DSH_VERSION"
     "@deepseek-ai/dsh-attachment@$DSH_VERSION" "@deepseek-ai/dsh-authorization@$DSH_VERSION"
     "@deepseek-ai/dsh-bash-local@$DSH_VERSION" "@deepseek-ai/dsh-brand@$DSH_VERSION"
     "@deepseek-ai/dsh-client-connection@$DSH_VERSION" "@deepseek-ai/dsh-client-file-upload@$DSH_VERSION"
     "@deepseek-ai/dsh-client-ui-directory-picker-browse@$DSH_VERSION" "@deepseek-ai/dsh-client-ui-directory-picker-native@$DSH_VERSION"
-    "@deepseek-ai/dsh-code-runtime@$DSH_VERSION" "@deepseek-ai/dsh-command-feedback@$DSH_VERSION"
-    "@deepseek-ai/dsh-commands@$DSH_VERSION" "@deepseek-ai/dsh-compaction@$DSH_VERSION"
+    "@deepseek-ai/dsh-command-feedback@$DSH_VERSION" "@deepseek-ai/dsh-commands@$DSH_VERSION"
+    "@deepseek-ai/dsh-compaction@$DSH_VERSION" "@deepseek-ai/dsh-compaction-image-offload@$DSH_VERSION"
     "@deepseek-ai/dsh-cordis-host-runner@$DSH_VERSION" "@deepseek-ai/dsh-credentials@$DSH_VERSION"
-    "@deepseek-ai/dsh-deepseek-llm-api-extensions@$DSH_VERSION" "@deepseek-ai/dsh-file-reference@$DSH_VERSION"
-    "@deepseek-ai/dsh-fs@$DSH_VERSION" "@deepseek-ai/dsh-hook-protocol@$DSH_VERSION"
-    "@deepseek-ai/dsh-host-directory-picker@$DSH_VERSION" "@deepseek-ai/dsh-host-directory-picker-browse@$DSH_VERSION"
-    "@deepseek-ai/dsh-host-directory-picker-native@$DSH_VERSION" "@deepseek-ai/dsh-host-webserver@$DSH_VERSION"
-    "@deepseek-ai/dsh-invariants@$DSH_VERSION" "@deepseek-ai/dsh-jobs@$DSH_VERSION"
-    "@deepseek-ai/dsh-llm@$DSH_VERSION" "@deepseek-ai/dsh-llm-deepseek@$DSH_VERSION"
-    "@deepseek-ai/dsh-llm-retry@$DSH_VERSION" "@deepseek-ai/dsh-message-feedback@$DSH_VERSION"
-    "@deepseek-ai/dsh-native-command@$DSH_VERSION" "@deepseek-ai/dsh-output-retention@$DSH_VERSION"
-    "@deepseek-ai/dsh-permission-presets@$DSH_VERSION" "@deepseek-ai/dsh-sandbox@$DSH_VERSION"
-    "@deepseek-ai/dsh-sandbox-policy@$DSH_VERSION" "@deepseek-ai/dsh-scope@$DSH_VERSION"
-    "@deepseek-ai/dsh-sdk-protocol@$DSH_VERSION" "@deepseek-ai/dsh-session@$DSH_VERSION"
-    "@deepseek-ai/dsh-session-persistence@$DSH_VERSION" "@deepseek-ai/dsh-session-projection-cache@$DSH_VERSION"
-    "@deepseek-ai/dsh-session-query@$DSH_VERSION" "@deepseek-ai/dsh-session-telemetry@$DSH_VERSION"
-    "@deepseek-ai/dsh-session-title@$DSH_VERSION" "@deepseek-ai/dsh-session-title-llm@$DSH_VERSION"
-    "@deepseek-ai/dsh-settings@$DSH_VERSION" "@deepseek-ai/dsh-shell@$DSH_VERSION"
-    "@deepseek-ai/dsh-shell-env@$DSH_VERSION" "@deepseek-ai/dsh-spill@$DSH_VERSION"
-    "@deepseek-ai/dsh-storage@$DSH_VERSION" "@deepseek-ai/dsh-storage-domain@$DSH_VERSION"
-    "@deepseek-ai/dsh-subagent@$DSH_VERSION" "@deepseek-ai/dsh-subagent-in-process-driver@$DSH_VERSION"
+    "@deepseek-ai/dsh-deepseek-account@$DSH_VERSION" "@deepseek-ai/dsh-deepseek-llm-api-extensions@$DSH_VERSION"
+    "@deepseek-ai/dsh-error@$DSH_VERSION" "@deepseek-ai/dsh-experimental-forge@$DSH_VERSION"
+    "@deepseek-ai/dsh-experimental-speech-to-text@$DSH_VERSION" "@deepseek-ai/dsh-experimental-translator@$DSH_VERSION"
+    "@deepseek-ai/dsh-experimental-worktree@$DSH_VERSION" "@deepseek-ai/dsh-file-reference@$DSH_VERSION"
+    "@deepseek-ai/dsh-fs@$DSH_VERSION" "@deepseek-ai/dsh-host-directory-picker@$DSH_VERSION"
+    "@deepseek-ai/dsh-host-directory-picker-browse@$DSH_VERSION" "@deepseek-ai/dsh-host-directory-picker-native@$DSH_VERSION"
+    "@deepseek-ai/dsh-host-plugin-inventory@$DSH_VERSION" "@deepseek-ai/dsh-host-webserver@$DSH_VERSION"
+    "@deepseek-ai/dsh-jobs@$DSH_VERSION" "@deepseek-ai/dsh-llm@$DSH_VERSION"
+    "@deepseek-ai/dsh-llm-deepseek@$DSH_VERSION" "@deepseek-ai/dsh-llm-deepseek-account@$DSH_VERSION"
+    "@deepseek-ai/dsh-llm-deepseek-api-key@$DSH_VERSION" "@deepseek-ai/dsh-llm-retry@$DSH_VERSION"
+    "@deepseek-ai/dsh-message-feedback@$DSH_VERSION" "@deepseek-ai/dsh-native-command@$DSH_VERSION"
+    "@deepseek-ai/dsh-office-kit@$DSH_VERSION" "@deepseek-ai/dsh-otel@$DSH_VERSION"
+    "@deepseek-ai/dsh-output-retention@$DSH_VERSION" "@deepseek-ai/dsh-permission-presets@$DSH_VERSION"
+    "@deepseek-ai/dsh-ptc-runtime@$DSH_VERSION" "@deepseek-ai/dsh-ptc-runtime-node@$DSH_VERSION"
+    "@deepseek-ai/dsh-sandbox@$DSH_VERSION" "@deepseek-ai/dsh-sandbox-policy@$DSH_VERSION"
+    "@deepseek-ai/dsh-scope@$DSH_VERSION" "@deepseek-ai/dsh-sdk-protocol@$DSH_VERSION"
+    "@deepseek-ai/dsh-session@$DSH_VERSION" "@deepseek-ai/dsh-session-persistence@$DSH_VERSION"
+    "@deepseek-ai/dsh-session-projection-cache@$DSH_VERSION" "@deepseek-ai/dsh-session-query@$DSH_VERSION"
+    "@deepseek-ai/dsh-session-telemetry@$DSH_VERSION" "@deepseek-ai/dsh-session-title@$DSH_VERSION"
+    "@deepseek-ai/dsh-session-title-llm@$DSH_VERSION" "@deepseek-ai/dsh-settings@$DSH_VERSION"
+    "@deepseek-ai/dsh-shell@$DSH_VERSION" "@deepseek-ai/dsh-shell-env@$DSH_VERSION"
+    "@deepseek-ai/dsh-spill@$DSH_VERSION" "@deepseek-ai/dsh-storage@$DSH_VERSION"
+    "@deepseek-ai/dsh-storage-domain@$DSH_VERSION" "@deepseek-ai/dsh-subagent@$DSH_VERSION"
     "@deepseek-ai/dsh-subprocess@$DSH_VERSION" "@deepseek-ai/dsh-system-prompt@$DSH_VERSION"
     "@deepseek-ai/dsh-timeout@$DSH_VERSION" "@deepseek-ai/dsh-tools@$DSH_VERSION"
     "@deepseek-ai/dsh-typert-protocol@$DSH_VERSION" "@deepseek-ai/dsh-typert-registry@$DSH_VERSION"
     "@deepseek-ai/dsh-user-approval@$DSH_VERSION" "@deepseek-ai/dsh-user-questions@$DSH_VERSION"
     "@deepseek-ai/dsh-util-time@$DSH_VERSION" "@deepseek-ai/dsh-util-values@$DSH_VERSION"
     "@deepseek-ai/dsh-util-workspace-path@$DSH_VERSION" "@deepseek-ai/dsh-web@$DSH_VERSION"
-    "@deepseek-ai/dsh-workflow@$DSH_VERSION" "@deepseek-ai/dsh-workspace@$DSH_VERSION"
-    # --- 主包依赖树里已存在，但版本号独立于 dsh 的第三方包 ---
-    # 注意 cordis-plugin-group 版本是 1.0.x，与 dsh 版本无关；写成 @$DSH_VERSION 会 ETARGET
-    '@deepseek-ai/cordis-plugin-group@^1.0.2' '@cfworker/json-schema@^4.1.1'
-    # react 必须锁 18.x：dsh-web-frontend 依赖 react@^18.2.0，用 latest 会拉到 19.x（跨大版本不兼容）
-    'react@^18.3.1' 'react-dom@^18.3.1'
-    'bufferutil@^4.0.1' 'utf-8-validate@^5.0.2'
-    '@types/react@^18.3.12'
+    "@deepseek-ai/dsh-workflow@$DSH_VERSION" "@deepseek-ai/dsh-working-directory@$DSH_VERSION"
+    "@deepseek-ai/dsh-workspace@$DSH_VERSION"
+    # --- 版本独立于 dsh 的包（cordis-plugin-group 1.x / ws 可选原生加速包） ---
+    '@deepseek-ai/cordis-plugin-group@^1.1.0' 'bufferutil@^4.0.1'
+    'utf-8-validate@^5.0.2'
   )
   if ! "$NODE_NPM" install --prefix "$APP_PREFIX" "${PEERS[@]}" --no-audit --no-fund --legacy-peer-deps --cache "$NPM_CACHE" --registry=https://registry.npmmirror.com; then
     echo "      peer 补齐镜像失败，回退官方源 ..."

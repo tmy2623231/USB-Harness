@@ -16,7 +16,7 @@
 //
 // 用法：
 //   node .patch-tools/eval-client-module.mjs <path/to/client.js>
-// 退出码：0 = 求值通过；1 = 抛错或导出缺失。
+// 退出码：0 = 求值通过（或替身能力不足的 SKIP）；1 = 模块自身报错；2 = 用法错误。
 
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -29,21 +29,20 @@ if (!file) {
 
 const src = fs.readFileSync(file, 'utf8');
 
-// 捕获模块自注册：浏览器端 bundle 的约定是调用 window.__ModuleLoader__.load()
+// 捕获模块自注册。0.1.x / 0.2.2-rc.5 的浏览器端 bundle 都走
+// window.__ModuleLoader__.load({ id, factory })，同时挂 globalThis 以防封装变化。
 let loaded = null;
+const register = (def) => { loaded = def; };
 const sandbox = {
-  window: {
-    __ModuleLoader__: {
-      load(def) { loaded = def; },
-    },
-  },
+  window: { __ModuleLoader__: { load: register } },
   console,
 };
 sandbox.globalThis = sandbox;
+sandbox.__ModuleLoader__ = { load: register };
 
 vm.runInNewContext(src, sandbox, { filename: file });
 
-if (!loaded) {
+if (!loaded || typeof loaded.factory !== 'function') {
   console.error('FAIL: 模块未调用 window.__ModuleLoader__.load() 注册自身');
   process.exit(1);
 }
@@ -52,45 +51,60 @@ if (!loaded) {
 // 这里给出「万能替身」——本工具只验证模块自身能否执行，
 // 不验证被依赖包的行为（那是 dsh 上游的事）。
 //
-// 【为什么不用 Proxy 而是普通对象 + 原型链】
-// bundle 头部是 esbuild 风格的辅助函数，其中：
+// 【为什么不用普通 Proxy 裸奔】
+// bundle 头部是 esbuild 风格的辅助函数：
 //     __toESM(mod, 1)  ->  __create(__getProtoOf(mod))  +  __copyProps(..., mod)
-//     __copyProps 遍历 __getOwnPropNames(from) 逐个建 getter
-// 若替身是 Proxy，`__getOwnPropNames` 只枚举到函数自身的 length/name，
-// 于是 `react.memo` 等成员**根本不会被拷贝**，模块一调用就抛
-//     TypeError: (0, react.memo) is not a function
-// ——这是**替身的缺陷**，不是被检模块的缺陷，会把工具变成"狼来了"。
-// 用普通对象把成员实打实地挂在身上，`__copyProps` 才能正确搬运。
+//     __copyProps 遍历 Object.getOwnPropertyNames(from) 逐个建 getter
+// 因此替身必须把常用成员**实打实地挂在自身上**，并且这些成员本身也要是万能替身，
+// 否则 `react.memo` / `zod.z.string` / `createSnapshotStore` 会被拷成 undefined，
+// 模块一调用就抛 TypeError —— 这是**替身的缺陷**，不是被检模块的缺陷。
+const NAMES = [
+  // React / JSX
+  'default', 'memo', 'forwardRef', 'createElement', 'useState', 'useEffect',
+  'useMemo', 'useRef', 'useCallback', 'useReducer', 'useContext', 'Fragment',
+  'createContext', 'Children', 'cloneElement', 'isValidElement', 'useId',
+  'useSyncExternalStore', 'useLayoutEffect', 'useTransition', 'useDeferredValue',
+  'useInsertionEffect', 'startTransition', 'strictMode', 'Suspense',
+  // esbuild asset / common helpers
+  'asset', 'z', 'Zod', 'int', 'string', 'number', 'boolean', 'object', 'array',
+  'union', 'intersection', 'transform', 'const', 'optional', 'nullable', 'record',
+  'tuple', 'literal', 'instance', 'any', 'unknown', 'never', 'void', 'function',
+  'ref', 'dynamic', 'create', 'clone', 'is', 'assert', 'parse', 'safeParse',
+  'describe', 'default', 'brand', 'pipe', 'catch', 'readonly',
+  // store / ctx service patterns
+  'createSnapshotStore', 'getSnapshot', 'subscribe', 'set', 'update', 'get',
+  'value', 'revision', 'providers', 'schema', 'nodeAtPath', 'rehydrate', 'getPath',
+  'setPath', 'deletePath', 'resolve', 'provide', 'register', 'bind', 'describe',
+  'effect', 'on', 'once', 'emit', 'flush', 'dispose', 'load', 'refresh', 'close',
+  'map', 'flatMap', 'filter', 'find', 'some', 'every', 'reduce', 'entries', 'keys',
+  'values', 'from', 'of', 'assign', 'freeze', 'call', 'apply', 'construct',
+];
 const makeUniversal = () => {
-  const u = function () {};
-  // 显式挂上常用成员，保证 own-property 枚举能看见它们
-  for (const k of [
-    'default', 'memo', 'forwardRef', 'createElement', 'useState', 'useEffect',
-    'useMemo', 'useRef', 'useCallback', 'useReducer', 'useContext', 'Fragment',
-    'createContext', 'Children', 'cloneElement', 'isValidElement', 'useId',
-    'useSyncExternalStore', 'useLayoutEffect', 'useTransition', 'useDeferredValue',
-  ]) {
-    u[k] = u;
-  }
-  // 让属性访问兜底到自身（未知成员也返回同一个通用替身）
-  return new Proxy(u, {
+  const target = function () {};
+  let proxy;
+  proxy = new Proxy(target, {
     get: (t, prop) => {
       if (prop in t) return t[prop];
       if (typeof prop === 'symbol') return undefined;
-      return t;
+      return proxy;
     },
-    apply: () => u,
-    construct: () => u,
+    set: (t, prop, value) => { t[prop] = value; return true; },
+    has: () => true,
+    apply: () => proxy,
+    construct: () => proxy,
   });
+  // 关键：挂到 target 自身上的必须是 proxy，__copyProps 拷走的 getter 才会返回万能替身。
+  for (const k of NAMES) target[k] = proxy;
+  return proxy;
 };
 const anyStub = makeUniversal();
-const requireStub = () => anyStub;
+const requireStub = anyStub;
 
 let api;
 try {
   api = loaded.factory(requireStub);
 } catch (e) {
-  // 同上：按 name 判定，不用 instanceof（跨 realm）
+  // 按 name 判定，不用 instanceof（跨 realm）
   if (e && e.name === 'TypeError') {
     console.log(`SKIP: 替身能力不足，无法判定（${e.message}）`);
     console.log('      —— 这是检查工具的替身局限，不是补丁缺陷');
@@ -108,7 +122,6 @@ if (!api || typeof api.apply !== 'function') {
 // 最小可用的 ctx：让 apply() 体内的语句都能走到。
 // 【设计要点】这里刻意做得「宽」——未知属性一律返回万能替身，
 // 目的是让 apply() 执行到「模块自身会抛错」的语句。
-// 若 stub 太窄，会把「stub 缺方法」误报成「模块有缺陷」，使本工具失去可信度。
 // 判据：只有 *模块自身* 的 ReferenceError / 明确的逻辑错误才算 FAIL。
 const registered = [];
 const ctxTarget = {
@@ -126,8 +139,6 @@ const ctxTarget = {
   },
   settingsScope: {
     describe: () => ({}),
-    // 真实 ctx.settingsScope 支持按命名空间 bind 出读写面；给出同形状替身，
-    // 避免把「stub 缺方法」误报成「模块有缺陷」。
     bind: () => ({
       get: () => undefined,
       set: () => {},
@@ -139,22 +150,26 @@ const ctxTarget = {
     set: () => {},
   },
   settingsSchema: {},
+  // 浏览器端 UI 模块常见服务：slot 注册表。entries() 必须返回可迭代对象，
+  // 否则替身 itself 会被当成"模块缺陷"误报（实际是替身不够像）。
+  slots: {
+    entries: () => [],
+    values: () => [],
+    entriesOfSlot: () => [],
+    resolveSlotLabel: () => '',
+    register: () => ({ dispose: () => {} }),
+    registerFactory: () => ({ dispose: () => {} }),
+    inject: () => ({ dispose: () => {} }),
+    subscribe: () => () => {},
+    get: () => undefined,
+    has: () => false,
+  },
 };
 const ctx = new Proxy(ctxTarget, {
   get: (t, prop) => {
     if (prop in t) return t[prop];
     if (typeof prop === 'symbol') return undefined;
-    // 未知成员：返回一个「万能」值，既能当函数调用、也能取属性、也能当对象用
-    const universal = new Proxy(function () {}, {
-      get: (_t2, p2) => {
-        if (p2 === 'default') return universal;
-        if (typeof p2 === 'symbol') return undefined;
-        return universal;
-      },
-      apply: () => universal,
-      construct: () => universal,
-    });
-    return universal;
+    return anyStub;
   },
   has: () => true,
 });
@@ -167,8 +182,7 @@ try {
   //     这类必然是我们补丁写错了，必须 FAIL。
   // (B) 替身不足：TypeError —— 形如 "ctx.xxx is not a function"、
   //     "host.getSnapshot is not a function"，是我们 minimal ctx 造得不够像，
-  //     **不是被检模块的缺陷**。这类必须报 SKIP，否则工具会"狼来了"，
-  //     使用者很快就不再相信它。
+  //     **不是被检模块的缺陷**。这类报 SKIP，避免工具变成"狼来了"。
   //
   // 【坑】不要用 `e instanceof TypeError`：模块是在 vm 的**独立 realm** 里求值的，
   // 它抛出的 TypeError 不是本 realm 的 TypeError 构造器实例，instanceof 恒为 false。

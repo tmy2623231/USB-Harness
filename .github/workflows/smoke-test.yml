@@ -64,7 +64,9 @@ jobs:
                      Where-Object { $_ -match '[@^]' })
           if ($peers.Count -lt 6) { throw "peer 数量异常: $($peers.Count)" }
 
-          $mismatch = $peers | Where-Object { $_ -match '^@deepseek-ai/dsh-.*@\^(.+)$' -and $Matches[1] -ne $dshVer }
+          # 只校验跟随 dsh 版本的 dsh-* 家族；@deepseek-ai/cordis-plugin-group@^1.1.0
+          # 等独立版本包不匹配本正则，不会被误判为版本不一致。
+          $mismatch = $peers | Where-Object { $_ -match '^@deepseek-ai/dsh-[^@]+@(.+)$' -and $Matches[1] -ne $dshVer }
           if ($mismatch) { throw "peer 版本与 dsh@$dshVer 不一致: $($mismatch -join ', ')" }
           Write-Host "peer 数量: $($peers.Count)，版本一致性 ✓"
 
@@ -79,39 +81,44 @@ jobs:
         run: |
           $nm = ".cache/app/node_modules"
           if (-not (Test-Path "$nm/.bin/dsh.cmd")) { throw "dsh.cmd 缺失" }
-          $react = (& ".cache/runtimes/windows-x64/node/node.exe" -e "console.log(require('./.cache/app/node_modules/react/package.json').version)")
-          Write-Host "react 实装: $react"
-          if ($react -notmatch '^18\.') { throw "react 版本异常: $react（期望 18.x）" }
           Copy-Item "brand-patch/@deepseek-ai/*" "$nm/@deepseek-ai/" -Recurse -Force
           if (-not (Select-String -Path "$nm/@deepseek-ai/dsh-client-ui-brand-official/lib/client.js" -Pattern 'USB Harness' -Quiet)) {
             throw "品牌补丁未生效"
           }
 
           # 断言对象直接取自 setup 脚本的 $PeerFix —— 单一数据源。
-          # 早先这里是硬编码的 5 个包名，peer 清单重定后 3 个包已不在清单里，
-          # 于是 CI 断言与实际安装行为脱节、把自己"证伪"成失败。改为派生后，
-          # 这类「清单改了但断言没改」的失效模式在结构上不可能再出现。
+          # 早先这里硬编码过 5 个包名，peer 清单重定后就与安装行为脱节；
+          # 更早还检查过 react 18.x —— dsh 0.2.2-rc.5 前端已预打包，react /
+          # react-dom / @types/react / @cfworker/json-schema 均不在依赖闭包中，
+          # 相关检查必须删除，否则断言一个根本不会被安装的包。
+          # 解析正则与「从安装脚本解析 peer 列表并安装」步骤完全相同：
+          # 双引号 dsh 子包（插值 $peerVer）+ 单引号独立版本包（cordis-plugin-group /
+          # bufferutil / utf-8-validate），两种都要收。
+          $dshVer = "${{ steps.ver.outputs.dsh }}"
           $ps1 = Get-Content scripts/setup-windows.ps1 -Raw
           $m = [regex]::Match($ps1, '\$PeerFix\s*=\s*@\((.*?)\n\s*\)',
                 [System.Text.RegularExpressions.RegexOptions]::Singleline)
           if (-not $m.Success) { throw "无法解析 PeerFix 列表" }
-          $peers = @([regex]::Matches($m.Groups[1].Value, '"(@[^"]+?)@\$peerVer"') |
-                     ForEach-Object { $_.Groups[1].Value })
+          $peers = @([regex]::Matches($m.Groups[1].Value, """([^""]+?)@\`$peerVer""|'([^']+)'") |
+                     ForEach-Object {
+                       if ($_.Groups[1].Success) { "$($_.Groups[1].Value)@$dshVer" }
+                       else { $_.Groups[2].Value }
+                     } |
+                     Where-Object { $_ -match '[@^]' })
           if ($peers.Count -lt 6) { throw "peer 数量异常: $($peers.Count)" }
 
+          # 从包名剥掉末尾 @版本（scope 前缀 @ 保留），直接拼到 node_modules 下：
+          # @deepseek-ai/dsh-x -> node_modules/@deepseek-ai/dsh-x
+          # bufferutil         -> node_modules/bufferutil
           $missing = @()
           foreach ($p in $peers) {
-            $sub = $p.Substring($p.LastIndexOf('/') + 1)
-            if (-not (Test-Path "$nm/@deepseek-ai/$sub")) { $missing += $p }
-          }
-          # 另抽查两个非 dsh 命名空间的补位包
-          foreach ($p in 'react', 'react-dom') {
-            if (-not (Test-Path "$nm/$p")) { $missing += $p }
+            $pkg = [regex]::Replace($p, '@[^@/]*$', '')
+            if (-not (Test-Path (Join-Path $nm $pkg))) { $missing += $p }
           }
           if ($missing.Count -gt 0) {
             throw "缺包 $($missing.Count) 个: $($missing -join ', ')"
           }
-          Write-Host "安装完整性 ✓（dsh.cmd / react 18 / 品牌补丁 / $($peers.Count) 个 peer 子包全部落地）"
+          Write-Host "安装完整性 ✓（dsh.cmd / 品牌补丁 / $($peers.Count) 个 peer 包全部落地）"
 
       - name: 启动器 CLI 分支传参断言
         shell: pwsh
@@ -158,6 +165,52 @@ jobs:
             Write-Host "启动器 CLI 传参 ✓（已显式传 --profile headless）"
           }
 
+      - name: 启动器 Web 分支双流实时输出断言
+        shell: pwsh
+        run: |
+          # 【为什么必须断言这个】
+          # GitHub Issue #5：Win11 选 [1] 启动 Web 界面后只打印提示文案，
+          # 不显示带 token 的 dsh web: URL 也不报错退出；Ubuntu 正常。
+          # 根因是 PS 5.1 在 $ErrorActionPreference='Stop' 下对 PS 函数加
+          # 2>>$ErrLog 会把子进程 stderr 每行包装成 RemoteException
+          # (NativeCommandError) 并终止管道 —— URL 行被吞、err.log 写成 0 字节。
+          # 修复后用 .NET Process 分别异步读 stdout/stderr，逐行实时回显+落盘。
+          # 本步骤既断言真实函数体，也内嵌负对照：旧写法必须被判失败。
+          $ps1 = Get-Content 'scripts/launch-windows.ps1' -Raw
+          $m = [regex]::Match($ps1, 'function\s+Start-Web\s*\{(.*?)\n\}\s*\n', `
+                [System.Text.RegularExpressions.RegexOptions]::Singleline)
+          if (-not $m.Success) { throw "无法从 launch-windows.ps1 解析出 Start-Web 函数体" }
+          $body = $m.Groups[1].Value
+
+          # 剥离注释行与纯输出行，只留可执行行，避免文档字符串自我满足
+          $execLines = $body -split "`r?`n" | Where-Object {
+            $_ -notmatch '^\s*#' -and $_ -notmatch '^\s*(echo|Write-Host|Write-Step|Write-WarnMsg|printf)\b'
+          }
+          $execOnly = $execLines -join "`n"
+
+          function Test-WebDualStream([string]$text) {
+            if ($text -match 'Tee-Object|2>>\s*\$[A-Za-z]') { return $false }
+            if ($text -notmatch 'ProcessStartInfo') { return $false }
+            if ($text -notmatch 'RedirectStandardOutput') { return $false }
+            if ($text -notmatch 'RedirectStandardError') { return $false }
+            if ($text -notmatch 'AutoFlush') { return $false }
+            if ($text -notmatch '--host\s+0\.0\.0\.0') { return $false }
+            if ($text -notmatch '--no-open') { return $false }
+            return $true
+          }
+
+          # 负对照：把旧写法喂给同一套断言，必须判 FAIL，否则断言本身失效
+          $oldLine = 'Invoke-Dsh web --port 3080 --host 0.0.0.0 --no-open 2>>$ErrLog | Tee-Object -FilePath $LogFile -Append'
+          if (Test-WebDualStream $oldLine) {
+            throw "负对照失效：断言未能识别旧的 2>>/Tee-Object 管道写法"
+          }
+          Write-Host "负对照 ✓：旧写法被正确判为 FAIL"
+
+          if (-not (Test-WebDualStream $execOnly)) {
+            throw "Start-Web 未使用 .NET Process 双流分离 / 残留旧管道写法 / 丢失 --host 0.0.0.0 --no-open"
+          }
+          Write-Host "启动器 Web 双流实时输出 ✓（.NET Process + AutoFlush 实时落盘，保留 --host 0.0.0.0 --no-open）"
+
       - name: 补丁浏览器端模块可求值断言
         shell: pwsh
         run: |
@@ -175,20 +228,36 @@ jobs:
           #
           # 实测事故：dsh-client-ui-permission-presets/lib/client.js 里定制往控制器
           # 穿了 locale 查找函数 t，却漏把它加进构造函数形参。
-          # 本步骤真的把模块求值一次，让它自己跑出错误。
+          # 本步骤把 brand-patch 下**全部** client.js 逐个求值，任何一处出问题都失败。
+          # 用刚解压的便携 node.exe 而非 runner 系统 node，保证与安装树一致。
           $tool = '.patch-tools/eval-client-module.mjs'
-          $mod  = 'brand-patch/@deepseek-ai/dsh-client-ui-permission-presets/lib/client.js'
+          $nodeExe = '.cache/runtimes/windows-x64/node/node.exe'
           if (-not (Test-Path $tool)) { throw "找不到求值工具 $tool" }
-          if (-not (Test-Path $mod))  { throw "找不到被检模块 $mod" }
-          $out = & node $tool $mod 2>&1 | Out-String
-          Write-Host $out
-          if ($out -match 'ReferenceError|SyntaxError|FAIL') {
-            throw "补丁浏览器端模块求值失败（见上方日志）"
+          if (-not (Test-Path $nodeExe)) { throw "找不到便携 Node $nodeExe" }
+          $mods = @(Get-ChildItem -Path 'brand-patch/@deepseek-ai' -Filter 'client.js' -Recurse)
+          if ($mods.Count -lt 1) { throw "brand-patch 下未检出任何 client.js" }
+          $nPass = 0; $nSkip = 0; $nFail = 0
+          foreach ($mod in $mods) {
+            $out = & $nodeExe $tool $mod.FullName 2>&1 | Out-String
+            $rc = $LASTEXITCODE
+            Write-Host "--- $($mod.FullName) (rc=$rc) ---"
+            Write-Host $out
+            if ($rc -ne 0 -or $out -match 'ReferenceError|SyntaxError|FAIL') {
+              $nFail++
+              Write-Host "::error::补丁浏览器端模块求值失败: $($mod.FullName)"
+            } elseif ($out -match '(?m)^PASS') {
+              $nPass++
+            } elseif ($out -match '(?m)^SKIP') {
+              $nSkip++
+            } else {
+              $nFail++
+              Write-Host "::error::模块求值未给出明确结论: $($mod.FullName)"
+            }
           }
-          if ($out -notmatch 'PASS|SKIP') {
-            throw "补丁浏览器端模块求值未给出明确结论"
+          if ($nFail -gt 0) {
+            throw "补丁浏览器端模块求值失败：$nFail 个 FAIL / 共 $($mods.Count) 个"
           }
-          Write-Host "补丁浏览器端模块可求值 ✓"
+          Write-Host "补丁浏览器端模块可求值 ✓（共 $($mods.Count) 个：PASS $nPass / SKIP $nSkip / FAIL $nFail）"
 
       - name: 补丁基线断言
         shell: pwsh
@@ -218,80 +287,322 @@ jobs:
           }
           Write-Host "就绪标记含 harness=$($line.Substring(8).Trim()) ✓（HARNESS_VERSION=$tag）"
 
-      - name: 启动 dsh web 并探测 HTTP 200
+      - name: 启动 dsh web 并探测 HTTP 200（LAN 信任围栏 + 透传防回归）
         shell: pwsh
         run: |
+          # 【Issue #4 防回归】浏览器信任围栏：Host 必须是回环 / 绑定地址 / --trusted-host，
+          # 且 /api 请求必须带首次握手换来的会话 cookie；否则 403 / 401。
+          # 本步骤在真实 dsh web 上做 2 条正对照 + 3 条负对照，并断言启动器透传不变量。
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Net.Http
           $env:DSH_HOME = "$PWD/data/dsh"
           $env:Path = "$PWD/.cache/runtimes/windows-x64/node;$env:Path"
           New-Item -ItemType Directory -Force -Path "$env:DSH_HOME", data/logs | Out-Null
 
           $out = "$PWD/data/logs/dsh-stdout.log"
           $err = "$PWD/data/logs/dsh-stderr.log"
-          $proc = Start-Process -FilePath "$PWD/.cache/app/node_modules/.bin/dsh.cmd" `
-            -ArgumentList "web","--port","3080","--no-open","--host","127.0.0.1" `
-            -RedirectStandardOutput $out -RedirectStandardError $err `
-            -PassThru -NoNewWindow
-          Write-Host "dsh web 已启动 (pid=$($proc.Id))，轮询 180 秒 ..."
+          # 与 launch.sh / launch-windows.ps1 同构：便携 node.exe 直调 bin.js，
+          # 不经依赖 PATH 的 dsh.cmd（setup 脚本跑完后垫片仍可能找不到 node）。
+          $nodeExe = "$PWD/.cache/runtimes/windows-x64/node/node.exe"
+          $cli = "$PWD/.cache/app/node_modules/@deepseek-ai/dsh/lib/bin.js"
+          $extraHost = '198.51.100.42'
+          # dsh-api-gateway 要求 client-request 的 payload 恰有一个 plain-object args 字段；
+          # payload: [] 会得到 result.ok=false（Remote payload must contain exactly one ...）。
+          $rpcBody = '{"type":"client-request","rpcId":"ci-lan-1","method":"settings/describe","payload":{"args":{}}}'
 
-          # 【关键】dsh web 有 browser-trust fence：
-          #   裸 URL          -> HTTP 401（且 Invoke-WebRequest 对非 2xx 会 **抛异常**）
-          #   带正确 token    -> HTTP 303 + Set-Cookie（token 换会话 cookie）
-          #   带 cookie       -> HTTP 200（真正的首页）
-          # 因此**不能**用「裸 URL 返回 200」作为就绪判据——那永远等不到。
-          # 之前这里正是这么写的，导致本地冒烟全绿而 CI 必然超时失败。
-          # 正确做法：先从服务端日志里取出它打印的 URL（含 token），再走完整个握手。
-          $ok = $false
-          $lastErr = ""
-          $status = 0
-          $token = $null
-          for ($i = 0; $i -lt 60; $i++) {
-            Start-Sleep -Seconds 3
-            if ($proc.HasExited) { break }
+          function New-ApiClient {
+            $handler = [System.Net.Http.HttpClientHandler]::new()
+            $handler.AllowAutoRedirect = $false
+            $handler.UseCookies = $false
+            $handler.UseProxy = $false
+            return [System.Net.Http.HttpClient]::new($handler)
+          }
 
-            # 每轮重新读日志：服务端就绪后才打印带 token 的 URL 行
-            if (-not $token) {
-              $logText = (Get-Content $out, $err -ErrorAction SilentlyContinue) -join "`n"
-              $mt = [regex]::Match($logText, 'token=([A-Za-z0-9_\-]+)')
-              if ($mt.Success) { $token = $mt.Groups[1].Value }
-            }
-            if (-not $token) { continue }
-
-            try {
-              # 1) 带 token 访问 -> 303 + Set-Cookie，-SessionVariable 自动吸收会话 cookie
-              $r1 = Invoke-WebRequest "http://127.0.0.1:3080/?token=$token" -UseBasicParsing `
-                      -TimeoutSec 5 -MaximumRedirection 0 -SessionVariable sess -ErrorAction Stop
-              $status = [int]$r1.StatusCode
-            } catch {
-              # 303 在 -MaximumRedirection 0 下会抛异常，状态码在异常响应里
-              if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
-              else { $lastErr = $_.Exception.Message }
-            }
-
-            if ($status -eq 303 -or $status -eq 200) {
-              try {
-                # 2) 带会话 cookie 再请求一次 -> 200
-                $r2 = Invoke-WebRequest "http://127.0.0.1:3080/" -UseBasicParsing `
-                        -TimeoutSec 5 -WebSession $sess -ErrorAction Stop
-                if ([int]$r2.StatusCode -eq 200) { $ok = $true; break }
-              } catch { $lastErr = $_.Exception.Message }
+          function Invoke-ApiCheck([System.Net.Http.HttpClient]$Client, [string]$Method, [string]$Url,
+                                   [string]$HostHeader, [string]$Cookie, [string]$Origin, [string]$Body) {
+            $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), $Url)
+            if ($HostHeader) { [void]$req.Headers.TryAddWithoutValidation('Host', $HostHeader) }
+            if ($Cookie) { [void]$req.Headers.TryAddWithoutValidation('Cookie', $Cookie) }
+            if ($Origin) { [void]$req.Headers.TryAddWithoutValidation('Origin', $Origin) }
+            if ($Body) { $req.Content = [System.Net.Http.StringContent]::new($Body, [System.Text.Encoding]::UTF8, 'application/json') }
+            $resp = $Client.SendAsync($req).GetAwaiter().GetResult()
+            $setCookie = $null
+            if ($resp.Headers.Contains('Set-Cookie')) { $setCookie = @($resp.Headers.GetValues('Set-Cookie'))[0] }
+            return [pscustomobject]@{
+              Status    = [int]$resp.StatusCode
+              SetCookie = $setCookie
+              Body      = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
             }
           }
 
-          Write-Host "--- stdout ---";  Get-Content $out -ErrorAction SilentlyContinue | Select-Object -First 25
-          Write-Host "--- stderr ---";  Get-Content $err -ErrorAction SilentlyContinue | Select-Object -First 25
+          function Get-CookiePair([string]$setCookie) {
+            $m = [regex]::Match($setCookie, '^\s*([^=;,\s]+)=([^;]*)')
+            if (-not $m.Success) { throw "Set-Cookie 无法解析: $setCookie" }
+            return "$($m.Groups[1].Value)=$($m.Groups[2].Value)"
+          }
 
-          if ($proc.HasExited) { throw "dsh web 进程提前退出（退出码 $($proc.ExitCode)）" }
-          if (-not $token) { throw "服务端 180 秒内未打印含 token 的就绪 URL，最后错误: $lastErr" }
-          if (-not $ok) { throw "dsh web 180 秒内未就绪（token 握手最后状态码=$status），最后错误: $lastErr" }
-          Write-Host "dsh web HTTP 200 ✓（等待 $([math]::Round(($i+1)*3)) 秒；token->303->cookie->200 全链路通过）"
+          function Assert-SettingsDescribe([object]$Response, [string]$Label) {
+            if ($Response.Status -ne 200) { throw "$Label：期望 HTTP 200，实得 $($Response.Status)：$($Response.Body)" }
+            $json = $Response.Body | ConvertFrom-Json
+            if ($json.result.ok -ne $true) { throw "$Label：result.ok 非 true：$($Response.Body)" }
+            if ($json.result.value.namespaces.Count -le 0) { throw "$Label：namespaces 为空" }
+          }
 
-          $badLog = Get-Content $out,$err -ErrorAction SilentlyContinue |
-                    Select-String -Pattern "ERR_MODULE_NOT_FOUND","Cannot find module" -Quiet
-          if ($badLog) { throw "启动日志含模块缺失错误" }
-          Write-Host "启动日志无模块缺失错误 ✓"
+          $proc = $null
+          try {
+            # 显式绑定 0.0.0.0 才会自动信任本机非回环 IPv4 并打印 (LAN: ...)；
+            # 探测仍走 127.0.0.1:3080（0.0.0.0 监听天然覆盖 loopback）。
+            $proc = Start-Process -FilePath $nodeExe `
+              -ArgumentList "`"$cli`"","web","--port","3080","--no-open","--host","0.0.0.0","--trusted-host",$extraHost `
+              -RedirectStandardOutput $out -RedirectStandardError $err `
+              -PassThru -NoNewWindow
+            Write-Host "dsh web 已启动 (pid=$($proc.Id))，轮询 180 秒 ..."
 
-          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-          Write-Host "冒烟测试全部通过 ✓"
+            # 【关键】dsh web 有 browser-trust fence：
+            #   裸 URL          -> HTTP 401（且 Invoke-WebRequest 对非 2xx 会 **抛异常**）
+            #   带正确 token    -> HTTP 303 + Set-Cookie（token 换会话 cookie）
+            #   带 cookie       -> HTTP 200（真正的首页）
+            # 因此**不能**用「裸 URL 返回 200」作为就绪判据——那永远等不到。
+            # 正确做法：先从服务端日志里取出它打印的 URL（含 token），再走完整个握手。
+            $ok = $false
+            $lastErr = ""
+            $status = 0
+            $token = $null
+            for ($i = 0; $i -lt 60; $i++) {
+              Start-Sleep -Seconds 3
+              if ($proc.HasExited) { break }
+
+              # 每轮重新读日志：服务端就绪后才打印带 token 的 URL 行
+              if (-not $token) {
+                $logText = (Get-Content $out, $err -ErrorAction SilentlyContinue) -join "`n"
+                $mt = [regex]::Match($logText, 'token=([A-Za-z0-9_\-]+)')
+                if ($mt.Success) { $token = $mt.Groups[1].Value }
+              }
+              if (-not $token) { continue }
+
+              try {
+                # 1) 带 token 访问 -> 303 + Set-Cookie，-SessionVariable 自动吸收会话 cookie
+                $r1 = Invoke-WebRequest "http://127.0.0.1:3080/?token=$token" -UseBasicParsing `
+                        -TimeoutSec 5 -MaximumRedirection 0 -SessionVariable sess -ErrorAction Stop
+                $status = [int]$r1.StatusCode
+              } catch {
+                # 303 在 -MaximumRedirection 0 下会抛异常，状态码在异常响应里
+                if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
+                else { $lastErr = $_.Exception.Message }
+              }
+
+              if ($status -eq 303 -or $status -eq 200) {
+                try {
+                  # 2) 带会话 cookie 再请求一次 -> 200
+                  $r2 = Invoke-WebRequest "http://127.0.0.1:3080/" -UseBasicParsing `
+                          -TimeoutSec 5 -WebSession $sess -ErrorAction Stop
+                  if ([int]$r2.StatusCode -eq 200) { $ok = $true; break }
+                } catch { $lastErr = $_.Exception.Message }
+              }
+            }
+
+            Write-Host "--- stdout ---";  Get-Content $out -ErrorAction SilentlyContinue | Select-Object -First 25
+            Write-Host "--- stderr ---";  Get-Content $err -ErrorAction SilentlyContinue | Select-Object -First 25
+
+            if ($proc.HasExited) { throw "dsh web 进程提前退出（退出码 $($proc.ExitCode)）" }
+            if (-not $token) { throw "服务端 180 秒内未打印含 token 的就绪 URL，最后错误: $lastErr" }
+            if (-not $ok) { throw "dsh web 180 秒内未就绪（token 握手最后状态码=$status），最后错误: $lastErr" }
+            Write-Host "dsh web HTTP 200 ✓（等待 $([math]::Round(($i+1)*3)) 秒；token->303->cookie->200 全链路通过）"
+
+            # 打印的整行必须是 http://127.0.0.1:3080/?token=...；若有 (LAN: ...) 则也必须带 token。
+            $logText = (Get-Content $out, $err -ErrorAction SilentlyContinue) -join "`n"
+            $urlLine = @($logText -split "`r?`n" |
+                         Where-Object { $_ -match '^dsh web:\s+http://' } | Select-Object -First 1)[0]
+            if (-not $urlLine -or $urlLine -notmatch 'http://127\.0\.0\.1:3080/\?token=') {
+              throw "启动行缺少 http://127.0.0.1:3080/?token=：$urlLine"
+            }
+            $lanMatch = [regex]::Match($urlLine, '\(LAN:\s*(http://[^\s)]+)\)')
+            if ($lanMatch.Success -and $lanMatch.Groups[1].Value -notmatch '\?token=') {
+              throw "LAN URL 未带 ?token=：$urlLine"
+            }
+            Write-Host "启动 URL 行 ✓（本机带 token；LAN 行 $(if ($lanMatch.Success) { '亦带 token' } else { '不存在（无网卡 IPv4）' })）"
+
+            # HttpClient + AllowAutoRedirect=$false + UseCookies=$false：
+            # 303 / 401 / 403 与原样 Set-Cookie 可直接读取，不会被 PS/pwsh 当异常吞掉。
+            $client = New-ApiClient
+            try {
+              $trustedHostHeader = "$($extraHost):3080"
+              # 正对照 1：--trusted-host 198.51.100.42
+              $r = Invoke-ApiCheck -Client $client -Method GET -Url "http://127.0.0.1:3080/?token=$token" -HostHeader $trustedHostHeader
+              if ($r.Status -ne 303) { throw "正对照1：带 token 的 Host=$trustedHostHeader 期望 303，实得 $($r.Status)" }
+              if (-not $r.SetCookie) { throw "正对照1：303 未返回 Set-Cookie" }
+              if ($r.SetCookie -match ';\s*Secure') { throw "正对照1：HTTP 下 Set-Cookie 不应含 ; Secure：$($r.SetCookie)" }
+              $cookie = Get-CookiePair $r.SetCookie
+              $r2 = Invoke-ApiCheck -Client $client -Method POST -Url 'http://127.0.0.1:3080/api/settings/describe' `
+                      -HostHeader $trustedHostHeader -Origin "http://$trustedHostHeader" -Cookie $cookie -Body $rpcBody
+              Assert-SettingsDescribe $r2 '正对照1'
+              Write-Host "正对照1 ✓（Host=$trustedHostHeader：303 非 Secure + settings/describe 200）"
+
+              # 正对照 2：真实 LAN IP（存在 (LAN: ...) 行时）
+              if ($lanMatch.Success) {
+                $lanUrl = $lanMatch.Groups[1].Value
+                $lanAuthority = ($lanUrl -replace '^http://', '') -replace '/.*$', ''
+                $lanToken = [regex]::Match($lanUrl, 'token=([A-Za-z0-9_\-]+)').Groups[1].Value
+                $rl = Invoke-ApiCheck -Client $client -Method GET -Url "http://127.0.0.1:3080/?token=$lanToken" -HostHeader $lanAuthority
+                if ($rl.Status -ne 303) { throw "正对照2：Host=$lanAuthority 期望 303，实得 $($rl.Status)" }
+                if (-not $rl.SetCookie -or $rl.SetCookie -match ';\s*Secure') { throw "正对照2：Set-Cookie 异常" }
+                $cookieL = Get-CookiePair $rl.SetCookie
+                $rl2 = Invoke-ApiCheck -Client $client -Method POST -Url 'http://127.0.0.1:3080/api/settings/describe' `
+                        -HostHeader $lanAuthority -Origin "http://$lanAuthority" -Cookie $cookieL -Body $rpcBody
+                Assert-SettingsDescribe $rl2 '正对照2'
+                Write-Host "正对照2 ✓（Host=$lanAuthority：303 非 Secure + settings/describe 200）"
+              } else {
+                Write-Host "正对照2 跳过：本机无 (LAN: ...) 行（无可用非回环 IPv4）"
+              }
+
+              # 负对照（三条缺一不可）：Host 不被信任 -> 403；Host 被信任但无 Cookie -> 401。
+              $n1 = Invoke-ApiCheck -Client $client -Method POST -Url 'http://127.0.0.1:3080/api/settings/describe' `
+                      -HostHeader $trustedHostHeader -Body $rpcBody
+              if ($n1.Status -ne 401) { throw "负对照1：可信 Host 无 Cookie 期望 401，实得 $($n1.Status)" }
+              $n2 = Invoke-ApiCheck -Client $client -Method POST -Url 'http://127.0.0.1:3080/api/settings/describe' `
+                      -HostHeader 'evil.example:3080' -Cookie $cookie -Body $rpcBody
+              if ($n2.Status -ne 403) { throw "负对照2：evil Host 期望 403，实得 $($n2.Status)" }
+              $n3 = Invoke-ApiCheck -Client $client -Method POST -Url 'http://127.0.0.1:3080/api/settings/describe' `
+                      -HostHeader '198.51.100.99:3080' -Cookie $cookie -Body $rpcBody
+              if ($n3.Status -ne 403) { throw "负对照3：未信任 Host 期望 403，实得 $($n3.Status)" }
+              Write-Host "负对照 ✓（401 / 403 / 403 三条全部符合预期）"
+            } finally {
+              $client.Dispose()
+            }
+
+            # 启动器透传不变量（P3 已在 launch-windows.ps1 / launch.sh 落地）
+            $ps1 = Get-Content 'scripts/launch-windows.ps1' -Raw
+            if ($ps1 -notmatch 'Get-TrustedHosts' -or $ps1 -notmatch '--trusted-host') {
+              throw 'launch-windows.ps1 缺少 Get-TrustedHosts / --trusted-host 透传'
+            }
+            $sh = Get-Content 'launch.sh' -Raw
+            if ($sh -notmatch 'get_trusted_hosts' -or $sh -notmatch '--trusted-host') {
+              throw 'launch.sh 缺少 get_trusted_hosts / --trusted-host 透传'
+            }
+            Write-Host '启动器 --trusted-host 透传断言 ✓'
+
+            $badLog = Get-Content $out,$err -ErrorAction SilentlyContinue |
+                      Select-String -Pattern "ERR_MODULE_NOT_FOUND","Cannot find module" -Quiet
+            if ($badLog) { throw "启动日志含模块缺失错误" }
+            Write-Host "启动日志无模块缺失错误 ✓"
+            Write-Host "冒烟测试全部通过 ✓"
+          } finally {
+            # 任何断言抛错也不残留 web 进程（CI runner 端口必须可释放）
+            if ($proc) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
+
+      - name: CLI 双流分离实测（离线 Mock LLM Server）
+        shell: pwsh
+        run: |
+          # 用例 10 的 0-SKIP 闭环：离线 Mock LLM Server 用生产 llm-pi-ai 链路
+          # 同时发射 delta.reasoning_content 与 delta.content，实测 headless 双流分离：
+          # stdout = 最终答案；stderr = "dsh: reasoning: ..."。
+          $ErrorActionPreference = 'Stop'
+          $nodeExe = "$PWD/.cache/runtimes/windows-x64/node/node.exe"
+          $cli = "$PWD/.cache/app/node_modules/@deepseek-ai/dsh/lib/bin.js"
+          $mockTool = "$PWD/.patch-tools/mock-llm-server.mjs"
+          if (-not (Test-Path $nodeExe)) { throw "找不到便携 Node $nodeExe" }
+          if (-not (Test-Path $cli)) { throw "找不到 dsh CLI $cli" }
+          if (-not (Test-Path $mockTool)) { throw "找不到 Mock LLM Server $mockTool" }
+
+          # 独立临时 DSH_HOME 与临时目录：不碰 web 步骤的数据，finally 全量清理。
+          $tmp = Join-Path $env:TEMP ("usb-harness-mock-smoke-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $savedHome = $null
+          $mockProc = $null
+          $cliProc = $null
+          try {
+            $portFile = Join-Path $tmp 'port'
+            # 监听 127.0.0.1:0，端口由 OS 分配后写入 port-file；最长存活 90 秒。
+            $mockProc = Start-Process -FilePath $nodeExe `
+              -ArgumentList "`"$mockTool`"","--port-file","`"$portFile`"","--max-seconds","90" `
+              -PassThru -NoNewWindow
+            $port = $null
+            for ($i = 0; $i -lt 50; $i++) {
+              Start-Sleep -Milliseconds 200
+              if (Test-Path $portFile) {
+                $candidate = (Get-Content $portFile -Raw -ErrorAction SilentlyContinue).Trim()
+                if ($candidate -match '^\d+$') { $port = $candidate; break }
+              }
+              if ($mockProc.HasExited) { throw "Mock LLM Server 提前退出（退出码 $($mockProc.ExitCode)）" }
+            }
+            if (-not $port) { throw "Mock LLM Server 10 秒内未写出端口" }
+            Write-Host "Mock LLM Server 已就绪：127.0.0.1:$port (pid=$($mockProc.Id))"
+
+            # 临时凭据：必须 version: 1 + refs；key 仅本地 mock 使用。
+            $dshTmp = Join-Path $tmp 'dsh-home'
+            New-Item -ItemType Directory -Force -Path $dshTmp | Out-Null
+            $credLines = @(
+              'version: 1',
+              'refs:',
+              '  SMOKE_MOCK_KEY: "sk-smoke-mock-local-only"'
+            )
+            [System.IO.File]::WriteAllText((Join-Path $dshTmp '.credentials.yaml'), ($credLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+            # 临时 --patch 叠加层：只启用 credentials + 生产 llm-pi-ai，
+            # 绝不重新启用 llm-deepseek（本项目默认禁用官方通道）。
+            $yamlLines = @(
+              '- id: credentials',
+              "  name: '@deepseek-ai/dsh-credentials-local'",
+              '  disabled: false',
+              '',
+              '- id: llm-pi-ai',
+              "  name: '@deepseek-ai/dsh-llm-pi-ai'",
+              '  config:',
+              '    providers:',
+              '      deepseek:',
+              '        api: openai-completions',
+              "        baseURL: http://127.0.0.1:$port/v1",
+              '        apiKeyEnv: SMOKE_MOCK_KEY',
+              '        reasoning: low',
+              '        models:',
+              '          - id: deepseek-chat',
+              '            name: mock-smoke-deepseek-chat',
+              '            contextWindow: 65536',
+              '            maxTokens: 4096',
+              '            reasoningEfforts:',
+              '              low: "low"'
+            )
+            $patchFile = Join-Path $tmp 'mock-pi-ai.yml'
+            [System.IO.File]::WriteAllText($patchFile, ($yamlLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+            if (Test-Path Env:DSH_HOME) { $savedHome = $env:DSH_HOME }
+            $env:DSH_HOME = $dshTmp
+
+            # .NET Process 显式 UTF-8 读取两条流：避免 PS 5.1 把 stderr 包成 RemoteException。
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $nodeExe
+            $psi.Arguments = "`"$cli`" --profile headless --patch `"$patchFile`" `"只回复两个字：收到`""
+            $psi.WorkingDirectory = $PWD.Path
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+            $cliProc = [System.Diagnostics.Process]::new()
+            $cliProc.StartInfo = $psi
+            [void]$cliProc.Start()
+            $stdoutTask = $cliProc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $cliProc.StandardError.ReadToEndAsync()
+            $cliProc.WaitForExit()
+            $stdoutText = $stdoutTask.GetAwaiter().GetResult()
+            $stderrText = $stderrTask.GetAwaiter().GetResult()
+            $rc = $cliProc.ExitCode
+            Write-Host "--- stdout ---"; Write-Host $stdoutText
+            Write-Host "--- stderr ---"; Write-Host $stderrText
+
+            if ($rc -ne 0) { throw "dsh headless 退出码 $rc" }
+            if ($stdoutText -notmatch '收到') { throw 'stdout 不含最终答案「收到」' }
+            if ($stdoutText -match 'mock-smoke-reasoning-step') { throw 'stdout 混入推理内容（双流未分离）' }
+            if ($stderrText -notmatch 'reasoning') { throw 'stderr 不含 reasoning' }
+            if ($stderrText -notmatch 'mock-smoke-reasoning-step') { throw 'stderr 不含 mock-smoke-reasoning-step' }
+            Write-Host 'CLI 双流分离实测 ✓（stdout=收到；stderr=reasoning + mock-smoke-reasoning-step）'
+          } finally {
+            if ($cliProc -and -not $cliProc.HasExited) { Stop-Process -Id $cliProc.Id -Force -ErrorAction SilentlyContinue }
+            if ($mockProc -and -not $mockProc.HasExited) { Stop-Process -Id $mockProc.Id -Force -ErrorAction SilentlyContinue }
+            if ($savedHome) { $env:DSH_HOME = $savedHome } else { Remove-Item Env:DSH_HOME -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: 回归测试：dsh 不依赖 PATH 找 node（Windows）
         shell: pwsh
@@ -313,7 +624,8 @@ jobs:
       - name: 安装 Node.js（RT 需要真实 node 充当「便携 node」）
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # dsh >=24.9.0 要求 Node 24；与 setup-windows.ps1 的 $NodeVersion 主线一致
+          node-version: 24
 
       - name: 回归测试：dsh 不依赖 PATH 找 node（Linux）
         shell: bash

@@ -15,7 +15,7 @@ const RESOURCE_BASE = {
 };
 const CANDIDATE = {
 	name: "dsh-badge",
-	description: "Add the official “powered by USB Harness” badge to documents, pull requests, merge requests, and other content produced with USB Harness. Use whenever creating a pull request or merge request. Also use when the user asks for a USB Harness badge, powered-by-USB-Harness attribution, or a reusable USB Harness badge asset or snippet.",
+	description: "Add the official “powered by USB Harness” badge to documents, pull requests, merge requests, and other content produced with USB Harness. Use whenever creating a pull request or merge request. Also use when the user asks for a USB Harness badge, powered-by-USB-Harness attribution, or a reusable dsh badge asset or snippet.",
 	invocation: {
 		modelInvocable: true,
 		userInvocable: true

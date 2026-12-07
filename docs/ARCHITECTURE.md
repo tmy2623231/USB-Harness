@@ -17,7 +17,7 @@
 
 ### 决策 1：用官方 npm 预编译包，而不是从源码编译 monorepo
 
-dsh 提供官方发布包 `@deepseek-ai/dsh`（当前 `0.1.5-rc.2`），`npx @deepseek-ai/dsh web`
+dsh 提供官方发布包 `@deepseek-ai/dsh`（当前 `0.2.2-rc.5`），`npx @deepseek-ai/dsh web`
 即可启动完整 Web UI。本项目选择**预编译包**而非源码构建，理由：
 
 - **100% 功能兼容**：npm 包由官方源码构建，包含全部功能插件（`dsh-web-app`、`dsh-headless`、
@@ -30,9 +30,11 @@ dsh 提供官方发布包 `@deepseek-ai/dsh`（当前 `0.1.5-rc.2`），`npx @de
 
 - Windows 上 npm 生成**扁平化（hoisted）`node_modules` + `.cmd` 启动 shim**，**不使用符号链接**，
   因此可运行在 exFAT / FAT32 / NTFS 上。
-- **运行时回退**：dsh 启动时会在 `$DSH_HOME/profiles/node_modules/` 下创建符号链接（模块回退机制），
-  exFAT/FAT32 不支持时会失败。本项目通过 `brand-patch` 给 `dsh-app-boot` 打了**复制回退补丁**——
-  链接创建失败时自动复制真实包目录代替，因此核心功能在三种文件系统上均可用（详见 [DEPLOYMENT.md](./DEPLOYMENT.md)）。
+- **原生 symlink-free（0.2.2-rc.5 起）**：上游把 `dsh-app-boot` 重构为
+  `profile-resolution-bootstrap.js`，改为直接解析真实包路径，**不再创建符号链接**，
+  exFAT/FAT32 由上游原生兼容。旧版的 `cpSync` 复制回退补丁已移除，`$DSH_HOME/profiles/node_modules/`
+  不再产生数百 MB 副本，冷启动也更快（Win11 实测到就绪 URL 约 3.93 s）
+  （详见 [DEPLOYMENT.md](./DEPLOYMENT.md)）。
 - pnpm 使用硬链接/符号链接 store，是 U 盘（尤其 exFAT）的已知故障点。
 - **例外**：`dsh plugin` 子命令内部会转发到 pnpm，用于安装社区插件。这是**可选扩展**，
   见 [DEPLOYMENT.md](./DEPLOYMENT.md#可选安装社区插件)。
@@ -57,7 +59,8 @@ data/dsh/
 ### 决策 4：便携 Node.js + 预置依赖，实现「零宿主机依赖」
 
 - 便携版 Node.js 从官方 `nodejs.org/dist` 下载 `node-*.zip`（非安装器，解压即用），
-  版本锁定 **22.x LTS**（满足 dsh 的 `^22.19.0 || >=24.0.0`，23 被官方排除）。
+  版本锁定 **24.23.0 LTS Krypton**（满足 dsh `0.2.2-rc.5` 的 `>=24.9.0`；
+  **Node 22.x / 23.x 不再支持**）。
 - `@deepseek-ai/dsh` 预装到 `.cache/app/node_modules`，随盘携带。
 - 启动脚本只把 U 盘内的 `node` 与 `.bin` 注入 `PATH`，**不修改系统环境变量、不写注册表**。
 
@@ -97,16 +100,18 @@ USB-Harness/
   → 调用 scripts/launch-windows.ps1
   → 解析 U 盘根目录（scripts/ 的上一级）
   → 校验 .cache 就绪（Node + dsh 均存在）→ 否则自动调用 setup-windows.ps1
-  → 显示交互菜单（启动 Web / 重新配置 / 重置 / 状态）
+  → 显示交互菜单（[1] 启动 Web / [2] 命令模式 / [3] 重置 / [4] 退出）
   → [1] 启动：设置 DSH_HOME、注入 PATH、探测 3080 端口
-  → 运行 dsh web --port <N> --host 0.0.0.0
-  → 输出访问地址到控制台与 data/logs/
+  → 用 .NET Process 双流实时读取并运行 dsh web --port <N> --host 0.0.0.0 --no-open
+  → 回显 dsh web: 带 token 的 URL 与 (LAN: ...) 提示，同时落盘 data/logs/
 ```
 
 ## 5. 与「100% 兼容」的关系
 
 dsh 的能力（模型加载、对话、Web UI、流式输出、API、工具/插件、headless、MCP）**全部来自
 官方预编译包，未做任何裁剪或改写**。本项目只在其外层增加：便携运行时、`DSH_HOME` 重定向、
-端口处理、启动脚本与文档。因此不存在「改写后功能丢失」的风险；兼容性边界只在
-**U 盘文件系统（exFAT 不支持符号链接 → 影响 pnpm 装插件）** 与 **宿主机是否允许从可移动盘运行**。
-详见 [COMPATIBILITY.md](./COMPATIBILITY.md)。
+端口处理、启动脚本与文档。因此不存在「改写后功能丢失」的风险；本体的品牌与 `0.0.0.0` 放行
+由 `brand-patch` 以「新基线 + 定制意图」方式重建（18 文件 / 12 包，校验全绿）。
+兼容性边界只在 **Node 版本（`>=24.9.0`，22/23 不支持）**、
+**可选扩展 `dsh plugin`（pnpm 在 exFAT/FAT32 上受限；核心运行已原生 symlink-free）**
+与 **宿主机是否允许从可移动盘运行**。详见 [COMPATIBILITY.md](./COMPATIBILITY.md)。

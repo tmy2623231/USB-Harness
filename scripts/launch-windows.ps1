@@ -106,6 +106,34 @@ function Get-LaunchModeLabel {
     return 'Web（图形界面）'
 }
 
+# 额外信任的 Host（可选，解决 VM NAT / WSL2 / 反向代理 / 主机名访问的 403）：
+# 读取 config/launch.conf 中非注释的 trusted_hosts = ... 行与 $env:DSH_TRUSTED_HOSTS，
+# 按逗号/空白拆词、剥除可选引号、去空、保序去重；无有效项时返回空数组。
+# 以 --host 0.0.0.0 启动时本机网卡 IPv4 已由 dsh 自动信任，这里只透传额外条目。
+function Get-TrustedHosts {
+    $raw = @()
+    if (Test-Path $LaunchConf) {
+        $line = Get-Content $LaunchConf -ErrorAction SilentlyContinue |
+                Where-Object { $_ -match '^\s*trusted_hosts\s*=' } | Select-Object -First 1
+        if ($line) { $raw += ($line -split '=', 2)[1].Trim() }
+    }
+    if ($env:DSH_TRUSTED_HOSTS) { $raw += $env:DSH_TRUSTED_HOSTS }
+
+    $trusted = @()
+    foreach ($chunk in $raw) {
+        # 先剥除可选引号：否则被引号包住的 "host1, host2" 会在逗号处被拆坏
+        $clean = $chunk.Replace('"', '').Replace("'", '')
+        foreach ($item in ($clean -split '[\s,]+')) {
+            $h = $item.Trim()
+            # 只放行 authority 允许的字符，避免引号/空白/元字符混进命令行参数
+            if ($h -and $h -match '^[A-Za-z0-9._:\[\]-]+$' -and $trusted -notcontains $h) {
+                $trusted += $h
+            }
+        }
+    }
+    return $trusted
+}
+
 # 环境就绪？（便携 Node 与 dsh 入口都在；bin.js 缺失时接受垫片回退）
 function Test-Ready {
     return ((Test-Path $NodeExe) -and ((Test-Path $DshCli) -or (Test-Path $DshCmd)))
@@ -162,6 +190,14 @@ function Show-Status {
 }
 
 # 启动 Web 界面（长驻进程，Ctrl+C 停止后返回菜单）
+#
+# 【为什么必须自己读双流，不能用旧的 2>> + 管道回显写法】
+# Windows PowerShell 5.1 在全局 $ErrorActionPreference='Stop' 下，对 PS 函数
+# 加 `2>>$ErrLog` 会把子进程写入 stderr 的每一行包装成 RemoteException
+# （NativeCommandError）并直接终止管道：就绪 URL 那行还没回显就被吞掉，err.log
+# 写成 0 字节，用户只看到空白行——这正是 GitHub Issue #5 的现象。
+# 改用 .NET Process 直接拉起 node.exe，两个流各自用 ReadLineAsync 并发读，
+# 主线程逐行即时回显 + 落盘，互不阻塞、互不污染。
 function Start-Web {
     $usePort = 3080
     if (-not (Test-Port -Port 3080)) {
@@ -176,21 +212,135 @@ function Start-Web {
     Write-Host '  按 Ctrl+C 停止服务' -ForegroundColor DarkGray
     Write-Host ''
 
+    # 可选：把 config/launch.conf / DSH_TRUSTED_HOSTS 里的额外 Host 透传给 dsh。
+    # 使用 @() 包一层，确保无条目时也是数组（StrictMode 下 .Count 安全）。
+    $trustedHosts = @(Get-TrustedHosts)
+    $trustedArgs = ''
+    foreach ($h in $trustedHosts) { $trustedArgs += ' --trusted-host "' + $h + '"' }
+    if ($trustedHosts.Count -gt 0) {
+        Write-Host "  额外信任 Host: $($trustedHosts -join ', ')" -ForegroundColor DarkGray
+    }
+
     $env:DSH_HOME = $DshHome
     $env:Path = "$NodeDir;$env:Path"
+    # 无控制台句柄（计划任务/重定向启动）时设置 OutputEncoding 会抛异常，忽略即可
+    try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+
     # USB Harness: dsh 自己打开的是 http://0.0.0.0:port（浏览器不可访问），故加 --no-open，
     # 并且这里也**不再代为打开浏览器**——地址直接打印在控制台，由用户自行 Ctrl+左键打开。
-    # 不用 2>&1 | Tee-Object：PowerShell 会把 dsh 的每行 stderr 包成 ErrorRecord 并以整屏
-    # 红色块显示，真正的错误信息反而被淹没（历史上 Object.hasOwn 报错就是这样被藏起来的）。
-    # 改为 stdout 走 Tee（实时回显+记日志）、stderr 落 err.log；退出码非 0 时打印 err.log
-    # 尾部，让失败原因直接可见。
     Remove-Item $ErrLog -Force -ErrorAction SilentlyContinue
-    Invoke-Dsh web --port "$usePort" --host 0.0.0.0 --no-open 2>>$ErrLog | Tee-Object -FilePath $LogFile -Append
-    $exit = $LASTEXITCODE
-    if ($exit -ne 0 -and (Test-Path $ErrLog)) {
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    if (Test-Path $DshCli) {
+        $psi.FileName  = $NodeExe
+        $psi.Arguments = '"' + $DshCli + '" web --port ' + $usePort + ' --host 0.0.0.0 --no-open' + $trustedArgs
+    } else {
+        # 极老目录结构：没有 bin.js，回退 dsh.cmd 垫片（cmd.exe /c）
+        $psi.FileName  = $env:ComSpec
+        $psi.Arguments = '/c "' + $DshCmd + '" web --port ' + $usePort + ' --host 0.0.0.0 --no-open' + $trustedArgs
+    }
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError  = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding  = [Text.Encoding]::UTF8
+    $psi.CreateNoWindow = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $outWriter = $null
+    $errWriter = $null
+    $started = $false
+    $exit = -1
+    $urlPrinted = $false
+
+    try {
+        $proc.Start() | Out-Null
+        $started = $true
+
+        # AutoFlush：每行立刻落盘，异常退出也不丢日志
+        $outWriter = [System.IO.StreamWriter]::new($LogFile, $true, [Text.Encoding]::UTF8)
+        $errWriter = [System.IO.StreamWriter]::new($ErrLog, $true, [Text.Encoding]::UTF8)
+        $outWriter.AutoFlush = $true
+        $errWriter.AutoFlush = $true
+
+        # 同时挂起两条流的异步读：绝不同步 ReadToEnd（写满约 4KB 管道缓冲区会死锁），
+        # 也不用 Register-ObjectEvent（PS 5.1 下偶发丢行）。
+        $outTask = $proc.StandardOutput.ReadLineAsync()
+        $errTask = $proc.StandardError.ReadLineAsync()
+        $outDone = $false
+        $errDone = $false
+
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $hint8 = $false
+        $hint25 = $false
+
+        while ($true) {
+            $progress = $false
+            if (-not $outDone -and $outTask.IsCompleted) {
+                $line = $outTask.Result
+                $outDone = ($null -eq $line)
+                if (-not $outDone) {
+                    $outWriter.WriteLine($line)
+                    $progress = $true
+                    if ($line -match 'dsh web:\s*https?://') {
+                        Write-Host "  $line" -ForegroundColor Green
+                        $urlPrinted = $true
+                    } else {
+                        Write-Host "  $line"
+                    }
+                }
+            }
+            if (-not $errDone -and $errTask.IsCompleted) {
+                $line = $errTask.Result
+                $errDone = ($null -eq $line)
+                if (-not $errDone) {
+                    $errWriter.WriteLine($line)
+                    $progress = $true
+                    $color = 'DarkGray'
+                    if ($line -match '(?i)error|fail|exception|cannot find|not found') { $color = 'Yellow' }
+                    Write-Host "  $line" -ForegroundColor $color
+                }
+            }
+            if ($outDone -and $errDone) { break }
+
+            # 消费掉的行必须重新挂起下一次读取，否则只能读到第一行
+            if (-not $outDone -and $outTask.IsCompleted) { $outTask = $proc.StandardOutput.ReadLineAsync() }
+            if (-not $errDone -and $errTask.IsCompleted) { $errTask = $proc.StandardError.ReadLineAsync() }
+
+            if (-not $progress) { Start-Sleep -Milliseconds 50 }
+
+            if (-not $urlPrinted) {
+                if (-not $hint8 -and $watch.Elapsed.TotalSeconds -ge 8) {
+                    $hint8 = $true
+                    Write-Host '  正在初始化插件树与 Web 服务，请稍候…' -ForegroundColor DarkGray
+                }
+                if (-not $hint25 -and $watch.Elapsed.TotalSeconds -ge 25) {
+                    $hint25 = $true
+                    Write-Host "  服务启动较慢，若长时间无链接可查看 $ErrLog" -ForegroundColor Yellow
+                }
+            }
+        }
+
+        $proc.WaitForExit()
+        $exit = $proc.ExitCode
+    } finally {
+        # Ctrl+C / 异常中断也要杀干净派生的 node 进程树，否则孤儿进程会占住端口。
+        if ($started -and -not $proc.HasExited) {
+            try { & taskkill /PID $proc.Id /T /F 2>$null | Out-Null } catch { }
+            if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
+        }
+        if ($null -ne $outWriter) { try { $outWriter.Flush(); $outWriter.Dispose() } catch { } }
+        if ($null -ne $errWriter) { try { $errWriter.Flush(); $errWriter.Dispose() } catch { } }
+        try { $proc.Dispose() } catch { }
+    }
+
+    if ($exit -ne 0) {
         Write-Host ''
         Write-Host "[错误] dsh 退出码 $exit。错误详情（$ErrLog）：" -ForegroundColor Red
-        Get-Content $ErrLog -Tail 30 | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+        if (Test-Path $ErrLog) {
+            Get-Content $ErrLog -Tail 30 | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+        }
     }
     Write-Host ''
     Write-Host "dsh 已退出（代码 $exit）。按回车键返回菜单 ..." -ForegroundColor DarkGray

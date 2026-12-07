@@ -11,7 +11,7 @@
 [![Downloads](https://img.shields.io/github/downloads/tmy2623231/USB-Harness/total?color=green)](https://github.com/tmy2623231/USB-Harness/releases/latest)
 [![Stars](https://img.shields.io/github/stars/tmy2623231/USB-Harness?color=yellow)](https://github.com/tmy2623231/USB-Harness)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blueviolet)](launch.sh)
-[![dsh](https://img.shields.io/badge/dsh-0.1.5--rc.2-purple)](https://github.com/deepseek-ai/deepseek-harness)
+[![dsh](https://img.shields.io/badge/dsh-0.2.2--rc.5-purple)](https://github.com/deepseek-ai/deepseek-harness)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/tmy2623231/USB-Harness/pulls)
 
 </div>
@@ -51,28 +51,30 @@
 
 ---
 
-## 💾 U 盘格式要求（推荐 NTFS；exFAT / FAT32 也能跑）
+## 💾 U 盘格式要求（NTFS / exFAT / FAT32 均可；原生无 symlink）
 
-> **推荐 NTFS，但不再强制。** dsh 在文件系统不支持符号链接（如 FAT32 / exFAT）时，
-> 会自动回退为**真实目录复制**，因此三种常见格式均可正常运行。
+> **三种常见格式都能直接运行，不再需要复制回退。** 从 `0.2.2-rc.5` 起，上游把
+> `dsh-app-boot` 重构为 `profile-resolution-bootstrap.js`，改用**无符号链接（symlink-free）
+> 的模块解析架构**：不再向 `data/dsh/profiles/node_modules/` 写 junction / 符号链接，
+> FAT32 / exFAT 由上游原生兼容。此前为 FAT32/exFAT 准备的 `cpSync` 复制回退补丁已移除，
+> `profiles/node_modules/` 不再产生数百 MB 的真实包副本。
 
-**机制**：dsh 启动时会在 `data/dsh/profiles/node_modules/` 下创建符号链接（Windows 上为 junction）
-指向 `.cache/app/node_modules/` 中的真实包（模块回退机制）。NTFS 原生支持这类链接；
-若文件系统不支持（FAT32/exFAT），启动器自动**复制真实包目录**代替链接——功能完全一致，
-代价是 `profiles` 目录多占约几百 MB 空间（随包数量而定）。
+**机制**：`0.1.5-rc.2` 及更早版本会在 `profiles/node_modules/` 下创建符号链接指向
+`.cache/app/node_modules/` 中的真实包，文件系统不支持时由本项目补丁复制真实包目录兜底；
+`0.2.2-rc.5` 上游改为直接解析真实包路径，**不创建链接、也不需要副本**，三种文件系统上的
+启动路径完全一致。
 
 ### 三种常见格式对比
 
-| 格式 | 支持链接 | 单文件上限 | 跨平台兼容性 | 本项目 |
+| 格式 | 符号链接 | 单文件上限 | 跨平台兼容性 | 本项目 |
 |------|---------|-----------|-------------|--------|
-| **NTFS** | 支持（junction） | 无（最大 16EB） | Windows 原生读写；macOS 默认只读（需 Paragon / Tuxera 驱动）；Linux 可读写（ntfs-3g） | ✅ 首选（链接方式最省空间、性能最好） |
-| **exFAT** | 不支持 → 自动回退复制 | 无（最大 128PB） | Windows / macOS 原生读写；Linux 5.4+ 内核支持 | ✅ 推荐（跨平台读写最佳 + 回退兜底） |
-| **FAT32** | 不支持 → 自动回退复制 | **4GB**（单个文件超过 4GB 无法存储） | 全平台（旧设备兼容性最好） | ✅ 可用（回退复制；受 4GB 限制） |
+| **NTFS** | 不需要（原生无 symlink） | 无（最大 16EB） | Windows 原生读写；macOS 默认只读（需 Paragon / Tuxera 驱动）；Linux 可读写（ntfs-3g） | ✅ 首选 |
+| **exFAT** | 不需要（原生无 symlink） | 无（最大 128PB） | Windows / macOS 原生读写；Linux 5.4+ 内核支持 | ✅ 推荐（跨平台读写最佳） |
+| **FAT32** | 不需要（原生无 symlink） | **4GB**（单个文件超过 4GB 无法存储） | 全平台（旧设备兼容性最好） | ✅ 可用（受 4GB 限制） |
 
 > **选择建议**
-> - **Windows 为主** → NTFS：链接方式最省空间，`dsh plugin` 装社区插件也正常
-> - **需要 macOS / Windows 跨平台读写** → exFAT：macOS 上 NTFS 默认只读，exFAT 才是真跨平台；
->   回退机制保证核心功能照常运行
+> - **Windows 为主** → NTFS：读写性能最好
+> - **需要 macOS / Windows 跨平台读写** → exFAT：macOS 上 NTFS 默认只读，exFAT 才是真跨平台
 > - **仅兼容老设备** → FAT32：能跑，但受单文件 4GB 限制，不建议
 
 ### 格式化 / 转换步骤（Windows）
@@ -93,10 +95,10 @@
 
 - **转换 / 格式化前务必备份数据**，并先跑 `chkdsk X: /f`——文件系统有坏块时转换可能中途报错
   （如 `数据错误(循环冗余检查)`），虽然多数情况下仍能完成转换，但风险不可控
-- 在 exFAT / FAT32 上运行会启用**复制回退**：`data\dsh\profiles\node_modules\` 下是真实包副本而非链接，
-  多占约几百 MB 空间；若之前残留了空目录（如 `@deepseek-ai`），dsh 会自动重建，无需手动清理
-- **`dsh plugin`（装社区插件）仍需要符号链接**（内部用 pnpm），仅 NTFS 或本地磁盘可用；
-  exFAT / FAT32 上装插件会失败，属已知限制
+- `0.2.2-rc.5` 起核心运行**不依赖符号链接**：`data\dsh\profiles\node_modules\` 不再有数百 MB 副本；
+  旧版残留的空目录（如 `@deepseek-ai`）直接删掉即可，无需重建
+- **`dsh plugin`（装社区插件）另说**：该子命令内部用 pnpm，涉及 pnpm 自身的链接 / 存储机制，
+  在 exFAT / FAT32 上可能受限；它属可选扩展，不影响核心对话与 Web 服务
 - U 盘建议 USB 3.0+、容量 ≥ 8GB（完整包约 136MB，解压后约 500MB，运行期还会产生日志与会话数据）
 
 ---
@@ -114,7 +116,7 @@
 - ✅ **U 盘离线安装包**：`.cache/downloads/` 内置 Node 安装包，重装不依赖网络
 - ✅ **软重置**：清配置数据但保留运行环境，重置后无需重新下载
 - ✅ **默认监听 0.0.0.0:3080**：本机 + 局域网可访问；端口占用自动顺延
-- ✅ **格式兼容**：符号链接不可用时（FAT32/exFAT）自动回退为目录复制，NTFS / exFAT / FAT32 均可运行
+- ✅ **格式兼容（原生无 symlink）**：dsh 0.2.2-rc.5 用无符号链接的模块解析，NTFS / exFAT / FAT32 均可运行，不再需要目录复制回退
 - ✅ **图片输入（多模态）**：`read_image` 可直接把 PNG/JPEG/WebP/GIF 交给视觉模型；rc.2 起统一走规范化存储 + 回退管线，大图与多图不再轻易超限（固件/网关侧仍以目标网关自身的限制为准）
 
 ## 快速开始
@@ -208,7 +210,7 @@ headless 档位把输出分成两条流（这是上游的设计）：
 | **stdout** | 最终答案 | 以「===== 最终答案 =====」标题正常回显 |
 | **stderr** | 推理过程（`dsh: reasoning: …`） | 不刷屏，仅提示已写入 `dsh-cli.err.log` |
 
-> **历史坑位**：0.1.5-rc.2.4 之前，启动器用 PowerShell 的 `2>>file | Tee-Object`
+> **历史坑位**：早期包装版本（0.1.5 系列）中，启动器用 PowerShell 的 `2>>file | Tee-Object`
 > 接管道，PowerShell 会把 Node 的每一行 stderr 当**错误流**解释，逐行渲染成红字：
 >
 > ```
@@ -245,7 +247,7 @@ export DSH_HOME="<解压目录>/data/dsh"
   --profile headless "1+1 等于几"
 ```
 
-> 注意：`NO_ADAPTER` 时报错走的是 stderr。**0.1.5-rc.2.4 起**启动器已能正确区分
+> 注意：`NO_ADAPTER` 时报错走的是 stderr。**后续包装热修复起**启动器已能正确区分
 > 两条流，不会再渲染成红字；且 `NO_ADAPTER` 被明确识别为「未配模型」并给出配置指引。
 > 该进程退出码为 0，属正常终态。
 
@@ -289,7 +291,7 @@ export DSH_HOME="<解压目录>/data/dsh"
 |------|----------|------|
 | 便携 node 冷启动 | ≈ 0.75 s | Windows 首次加载 `node.exe`（从 U 盘/需杀软扫描） |
 | dsh 模块解析（`--version`） | ≈ 1.3 s | 插件树 + 依赖图解析 |
-| **`dsh web` 冷启动到可响应** | **≈ 8.3 s** | 上表各项叠加 + 前端资源装载 |
+| **`dsh web` 冷启动到可响应** | **≈ 3.93 s**（0.2.2-rc.5 实测） | 原生无 symlink 启动；0.1.5-rc.2 同项约 8.3 s |
 | token 交换握手 | ≈ 4 ms | 纯本地计算，可忽略 |
 | 带 cookie 取首页 | ≈ 7 ms（28.5 KB） | 之后为静态资源（gzip 后更小） |
 | 浏览器侧 JS 总量 | ≈ 9.8 MB（41 个 UI 包） | 首次加载需解压 + 执行，是「感觉慢」的主因 |
@@ -301,7 +303,9 @@ export DSH_HOME="<解压目录>/data/dsh"
    浏览器首次执行 + React 挂载占了大头。**第二次打开会走浏览器缓存**，明显变快。
 2. **U 盘顺序读 + 杀毒扫描**：`.cache/` 下上万个文件，每次冷启动都要重新遍历；
    实时防护对 `node.exe` 的首次扫描会额外增加数秒。
-3. **冷启动一次性开销**：便携 node 首次加载、插件树解析、会话目录初始化。
+3. **冷启动一次性开销**：便携 node 首次加载、插件树解析、会话目录初始化；`0.2.2-rc.5` 用原生无 symlink 解析，省掉了旧版创建链接 / 复制回退的那段开销。
+
+> 表中除标注外，细分项沿用 `0.1.5-rc.2` 实测口径；总体冷启动为本版 Win11 实机结果。
 4. **模型未配置不算卡点**：`NO_ADAPTER` 是立即返回的，不产生等待。
 
 **优化建议（按性价比排序）**：
@@ -309,7 +313,7 @@ export DSH_HOME="<解压目录>/data/dsh"
 - **把包放在本机硬盘（推荐）**：U 盘定位是"带走即用"，日常使用建议拷到本地 SSD
   再启动，可省掉 U 盘读 + 杀软扫描的两项开销。
 - **把包目录加入杀毒软件白名单**：实时防护停止对 `.cache/` 的逐文件扫描，效果最明显。
-- **保持 Web 服务常驻**：启动后不关，用浏览器刷新而非重启服务。首启 8.3 s 是**一次性的**，
+- **保持 Web 服务常驻**：启动后不关，用浏览器刷新而非重启服务。首启 3.93 s 是**一次性的**，
   之后就绪状态下的请求都在毫秒级。
 - **用本机 `http://127.0.0.1:3080` 而非局域网 IP**：loopback 免去网卡栈开销，
   上游也明确说明部分功能在局域网地址下受限。
@@ -374,15 +378,15 @@ USB-Harness/
 ## 版本锁定
 
 **项目版本号 = 适配的 dsh 版本**（Release tag 与 HARNESS_VERSION 都是 dsh 版本号，
-例如 `0.1.5-rc.2` 表示本包适配 dsh `0.1.5-rc.2`）。若需要发布「不涉及上游变更」的
-包装热修复，在 dsh 版本后追加纯数字补丁号，如 `0.1.5-rc.2.1`。
-v1.0.0–v1.0.5 为旧版外壳自编号，已弃用。
+例如 `0.2.2-rc.5` 表示本包适配 dsh `0.2.2-rc.5`）。若需要发布「不涉及上游变更」的
+包装热修复，在 dsh 版本后追加纯数字补丁号，如 `0.2.2-rc.5.1`。
+v1.0.0–v1.0.5 为旧版外壳自编号，已弃用。单 `main` 分支规范不变（无 `Release` 分支）。
 
 | 组件 | 版本 | 说明 |
 |------|------|------|
-| 本包（USB Harness） | `0.1.5-rc.2` | 版本号跟随适配的 dsh 版本（热修复可加 `.N` 后缀） |
-| `@deepseek-ai/dsh` | `0.1.5-rc.2` | 预发布候选版（rc），官方声明会有破坏性变更 |
-| 便携 Node.js | `22.23.2` (LTS Jod) | 满足 dsh `^22.19.0 \|\| >=24.0.0`（23 不支持） |
+| 本包（USB Harness） | `0.2.2-rc.5` | 版本号跟随适配的 dsh 版本（热修复可加 `.N` 后缀） |
+| `@deepseek-ai/dsh` | `0.2.2-rc.5` | npm `dist-tags.latest` 指向的预发布候选版（rc），官方声明会有破坏性变更 |
+| 便携 Node.js | `24.23.0` (LTS Krypton) | 满足 dsh `>=24.9.0`；**Node 22.x / 23.x 不再支持** |
 
 > **node 解析**：启动器用便携 node 的绝对路径直调 dsh 的 CLI 入口
 > （`lib/bin.js`），**不经过**依赖 PATH 的 `.bin` 垫片——机器上有没有 node、node 多旧，
@@ -391,42 +395,53 @@ v1.0.0–v1.0.5 为旧版外壳自编号，已弃用。
 
 > **peer 依赖补齐清单随版本重定**：dsh 的多个子包把彼此声明为 `peerDependencies`，主包 bundle
 > 未包含，而 `--legacy-peer-deps` 会跳过它们，导致启动报 `ERR_MODULE_NOT_FOUND`。
-> 补齐清单是**逐版本实测出来的**，不是固定值：`0.1.1-rc.2` 下为 25 个，`0.1.5-rc.2` 下为 **26 个**。
-> 重定方法（对安装树里全部 `@deepseek-ai/*` 的 import 说明符逐个做模块解析，凡解析不到的即为缺失项）
-> 见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#peer-依赖补齐清单的重定方法)。
+> 补齐清单是**逐版本实测出来的**，不是固定值：`0.1.1-rc.2` 为 25 个；
+> **`0.1.5-rc.2` 实际为 71 个注册表 peer（含第三方共 77 项）**——旧文档写「26 个」是把
+> 「主包自动覆盖 26 个」误当成补齐数，本次同步已修正；
+> **`0.2.2-rc.5` 为 86 项**：放宽上限至 `max_nodes=800, depth<6` 后扫描 314 个子包，
+> 发现 110 个 peer，主包自动覆盖 26 个，注册表需显式补齐 84 个（83 个跟随 dsh 版本的
+> `@deepseek-ai/dsh-*` + 1 个独立版本 `@deepseek-ai/cordis-plugin-group@^1.1.0`），
+> 再加 2 个 `ws` optional 第三方包（`bufferutil@^4.0.1`、`utf-8-validate@^5.0.2`）。
+> 全闭包 669 节点实测确认 `react` / `react-dom` / `@types/react` / `@cfworker/json-schema`
+> **零声明**（`dsh-web-frontend` 前端已由 Vite 预打包进 `dist/assets/vendor-*.js`），
+> 已从补齐清单与 CI `react 18` 断言中移除。
+> 重定方法见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#peer-依赖补齐清单的重定方法)。
 
-### dsh 0.1.5-rc.2 变更要点（相对 0.1.1-rc.2）
+### dsh 0.2.2-rc.5 变更要点（相对 0.1.5-rc.2）
 
 | 类别 | 变更 | 对你的影响 |
 |------|------|-----------|
-| **新功能** | 新增 `agent-presets` 挂载点（`dsh.configTrees`）：会话预设从发布包内的 `config/` 目录迁到可挂载的 preset 目录 | 无感；本项目 `brand-patch` 已随之调整落点，预设功能不受影响 |
-| **新功能** | CLI 新增 `--from-default-profile <name>`：以某个已保存的默认 profile 为起点启动 | 便于把调好的会话配置固化成默认档，命令模式同样受益 |
-| **行为变更** | 执行档位精简为 `web` / `acp` / `headless` / `sdk` 四种；裸跑 `dsh` 会直接报 `error: --profile <name> is required` | **必须显式给 profile**；本项目的「命令模式」即 `--profile headless`，已封装在启动器里，无需手敲 |
-| **行为变更** | Web 侧新增 `rejectElectronProfile` 校验；`import.meta.main` + `export { runCli }` 使 CLI 可作为模块被调用 | 无感；属于上游内部结构调整 |
-| **安全（本项目已定向放开）** | 上游收紧：`--host 0.0.0.0` 被显式拒绝（理由：会把远程代码执行暴露到网络） | **本项目保留放行**——U 盘插一台机器、同局域网设备访问是本项目的核心场景。此为**有意的定制差异**，不是漏洞：请务必只在可信内网使用，切勿对公网开放（详见「安全须知」） |
-| **问题修复** | 上游 0.1.1-rc.2 → 0.1.5-rc.2 区间累计修复（含插件树加载、会话持久化、工具链稳定性等） | 直接受益；本项目 `brand-patch` 已整体重做到 0.1.5-rc.2 基线，不会回滚这些修复 |
+| **破坏性变更** | `engines.node` 由 `^22.19.0 \|\| >=24.0.0` 收紧为 **`>=24.9.0`**；便携 Node 锁定 `24.23.0` (LTS Krypton) | **Node 22.x / 23.x 不再支持**；老包用户需下载新完整包（含新运行时），不能只更新 dsh 包 |
+| **新功能** | `dsh web` 新增 `--public-url <url>`、`--tls-cert <file>`、`--tls-key <file>` | 需要反向代理 / HTTPS 直挂时可配；本项目启动器默认不传这些参数，按需手动调用 `dsh web` 使用 |
+| **行为变更** | `dsh-app-boot` 重构为 `profile-resolution-bootstrap.js`，改用原生 symlink-free 模块解析；`dsh-client-connection` 拆为 `client.browser.js` + `client.node.js`；`dsh/lib/bin.js` 变为薄 shim，品牌替换迁移到新 chunk | 启动不再创建链接 / 复制回退，FAT32/exFAT 原生兼容且省去数百 MB 副本；Win11 冷启动到就绪 URL 实测 ≈ **3.93 s**（0.1.5-rc.2 约 8.3 s） |
+| **问题修复（本项目）** | GitHub Issue #5：Win11 下启动 Web 只停在空白光标、不显示带 token 的 `dsh web:` 链接（Ubuntu 正常）已修复 | 启动器改用 .NET `Process` 双流实时回显 + 落盘，8s/25s 启动心跳，`try/finally` 清理子进程树；详见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
+| **问题修复（本项目）** | GitHub Issue #4：局域网设备打开设置页报「加载提供方目录失败: settings are unavailable in this browser」或 401/403 已修复 | `--host 0.0.0.0` 时自动信任本机非回环 IPv4，`(LAN: ...)` 行改为打印带 token 的完整地址；NAT / WSL2 / 反代 / 主机名用 `trusted_hosts` / `DSH_TRUSTED_HOSTS` 透传 `--trusted-host`。详见下方「局域网设备首次访问」 |
+| **废弃项（本项目补丁）** | 移除 4 个已失效补丁：`dsh-app-boot/lib/index.js`、`dsh-client-connection/lib/client.js`、`dsh-client-ui-renderer/lib/client.js`、`dsh/lib/bin.js` | 无感；上游已重构，无需再打。品牌与 `0.0.0.0` 放行由新增的 5 个补丁文件承接 |
 
 **与上游的定制差异（本项目有意保留，非疏漏）**
 
 | # | 差异点 | 上游行为 | 本项目行为 | 原因 |
 |---|--------|----------|-----------|------|
-| 1 | `--host 0.0.0.0` | 显式报错拒绝 | 放行，默认监听 `0.0.0.0:3080` | U 盘共享场景需同网段设备访问；已用 `token` 交换会话 cookie 的 browser-trust fence 兜底 |
-| 2 | 符号链接创建失败 | 直接报错 | 自动回退为真实目录复制 | FAT32/exFAT 不支持 symlink，回退后三种格式均可运行 |
-| 3 | 品牌标识 / 产品名 / 欢迎文案 | DeepSeek 品牌 | 「USB Harness」自绘标识 | 去品牌化，避免用户误认为官方发行版 |
-| 4 | 官方 `llm-deepseek` 适配器 | 默认启用 | 默认禁用，仅保留自定义 OpenAI 兼容网关 | 密钥与网关由使用者自行提供，不绑定官方通道 |
-| 5 | 默认模型 | 官方默认 | `provider: deepseek` / `model: deepseek-chat`，但**不给它任何路由** | 上游的占位 provider 是个空引用，一跑就报 NO_ADAPTER、看着像程序坏了；改为官方 provider 名但无凭据无路由，首次在「设置 → 模型」配好即覆盖 |
+| 1 | `--host 0.0.0.0` | 显式报错拒绝 | 放行，默认监听 `0.0.0.0:3080`；`dsh-host-webserver/lib/index.js` 移除 `isWildcardAddress` 抛错，`dsh-web-app/lib/startup.js` 放行并把本机非回环 IPv4 加入 `trustedHosts` | U 盘共享场景需同网段设备访问；token 交换会话 cookie 的 browser-trust fence 兜底，务必只在可信内网使用 |
+| 2 | 本机地址展示与信任围栏 | 上游仅打印 `0.0.0.0`，不自动信任额外 Host | `dsh-web-app/lib/index.js` 把回环归一化为 `127.0.0.1:<port>`，并打印**带 token** 的 `(LAN: http://<本机IP>:<port>/?token=...)`；`--host 0.0.0.0` 时把本机非回环 IPv4 加入 `trustedHosts`，额外 Host 由启动器把 `trusted_hosts` / `DSH_TRUSTED_HOSTS` 转成 `--trusted-host` 透传 | 浏览器无法访问 `0.0.0.0`，需给出可点击地址；NAT / WSL2 / 反代 / 主机名访问的 Host 不在网卡列表上，需显式声明才不会 403 |
+| 3 | 符号链接 | 0.2.2-rc.5 上游已原生 symlink-free | 沿用上游，不再有复制回退补丁 | FAT32/exFAT 原生兼容，`profiles/node_modules/` 不再多占数百 MB |
+| 4 | 品牌标识 / 产品名 / 欢迎文案 | DeepSeek 品牌 | 「USB Harness」自绘标识（含暗色 `favicon-dark.svg`） | 去品牌化；`dsh --help` 实测 `DeepSeek=0 / USB Harness>=1` |
+| 5 | 官方 DeepSeek 通道 | 默认启用 | 全部禁用（`llm-deepseek` / `llm-deepseek-account` / `deepseek-account` / `web-search-deepseek` / `web-deepseek-api`），仅保留自定义 OpenAI 兼容网关 | 密钥与网关由使用者自行提供，不绑定官方通道 |
+| 6 | 默认模型 | 官方默认 | `provider: deepseek` / `model: deepseek-chat`，但**不给它任何路由** | 沿用 `0.1.5-rc.2.7` 决策：占位 provider 是空引用，一跑就报 NO_ADAPTER；首次在「设置 → 模型」配好即覆盖 |
 
 > **适用边界**：上游文档中的 Files API 配额项（`maxRequestFilesBytes` 等）仅在使用 **DeepSeek 官方通道**时生效。
 > 本项目默认已禁用官方适配器（见「品牌改造」），走自定义 OpenAI 兼容网关时以目标网关自身的限制为准。
 
-> 完整逐条清单见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)，
+> 完整逐条清单见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)，本次升级全过程见
+> [docs/UPGRADE_REPORT_0.2.2-rc.5.md](docs/UPGRADE_REPORT_0.2.2-rc.5.md)，
 > 同步流程见 [docs/RELEASE_README_SYNC.md](docs/RELEASE_README_SYNC.md)。
 
 ### 维护者：适配新版 dsh 的流程
 
 > 普通用户无需关心本节：直接下载 [Releases](https://github.com/tmy2623231/USB-Harness/releases/latest)
 > 最新完整包即可。本项目**不内置自动升级**——`brand-patch` 是整文件快照覆盖，
-> 让 npm 原地升级 dsh 会把 14 个包的定制悄悄覆盖掉，因此升级只走「改版本号 → 重新安装」一条路。
+> 让 npm 原地升级 dsh 会把 12 个包的定制悄悄覆盖掉，因此升级只走「改版本号 → 重新安装」一条路。
+> Node 运行时要求也从 `>=24.9.0` 起收紧，务必下载含运行时的完整包，不要只替换 dsh 包。
 
 1. 改 `scripts/setup-windows.ps1` 的 `$DshVersion` 与 `scripts/setup-unix.sh` 的 `DSH_VERSION` 为目标版本
 2. 按 [发布同步规范](docs/RELEASE_README_SYNC.md) 校验 `brand-patch` 基线是否与目标版本一致——**版本号与补丁基线必须同时改**，否则会「装旧版、打新版补丁」导致启动崩溃
@@ -455,8 +470,42 @@ v1.0.0–v1.0.5 为旧版外壳自编号，已弃用。
 `web: http://...?token=...` 一行（Ctrl+左键即可打开）；若需手动访问，请复制那一整行，
 **务必连 `?token=` 一起复制**——只抄域名和端口会得到 401。
 
-> 从别的设备（局域网 IP）访问时同理：先在本机用 token 地址打开一次完成握手，
-> 再把 `127.0.0.1` 换成本机局域网 IP；启动器打印的 `LAN:` 行只是地址提示，不含 token。
+#### 局域网设备首次访问（手机 / 平板 / 同事浏览器）
+
+`0.2.2-rc.5` 修复了 GitHub Issue #4：**启动器打印的 `(LAN: ...)` 行现在自带 token**，可直接点开。
+
+1. 在启动 Web 的电脑上找到控制台这一整行（Ctrl+左键即可打开）：
+   `dsh web: http://127.0.0.1:3080/?token=... (LAN: http://<本机IP>:3080/?token=...)`
+2. 局域网设备用浏览器打开 **`(LAN: ...)` 里的完整地址，必须带 `?token=...`**。
+   只抄 `http://<本机IP>:3080` 会得到 401；Host 换成未信任的域名 / IP 会得到 403。
+3. 首次握手成功后浏览器种下会话 cookie，之后访问干净地址即可，token 不用重复粘贴。
+
+| 现象 | 含义 |
+|------|------|
+| 本机 `http://127.0.0.1:3080` 或 LAN 地址不带 token → `401` | browser-trust fence 要求首次握手；补上 `?token=` 即可 |
+| LAN 地址带 token 后仍 `403` / 设置页报「加载提供方目录失败: settings are unavailable in this browser」 | 浏览器送来的 Host 不在信任围栏（见下方 NAT / WSL2 配置） |
+
+> `--host 0.0.0.0` 启动时，dsh 已自动信任本机所有非回环 IPv4，普通同网段访问无需额外配置。
+> 若经**虚拟机 NAT 端口转发、WSL2 跨网段、Docker / 反向代理、主机名（mDNS）**访问，
+> 浏览器送来的 Host 不在网卡列表上，需在 `config/launch.conf` 配 `trusted_hosts`，
+> 或设置环境变量 `DSH_TRUSTED_HOSTS`；启动器会自动把两者合并去重并转成 `--trusted-host` 透传给 dsh。
+>
+> ```ini
+> # config/launch.conf
+> mode = web
+> trusted_hosts = 198.51.100.10, my-host.local   # 仅格式演示（RFC 5737 文档地址），不会生效
+> ```
+>
+> ```powershell
+> $env:DSH_TRUSTED_HOSTS = '198.51.100.10, my-host.local'   # Windows（当前会话）
+> ```
+>
+> ```bash
+> DSH_TRUSTED_HOSTS='198.51.100.10, my-host.local' bash launch.sh   # Linux/macOS
+> ```
+>
+> 格式是 `host` 或 `host:port`，多条用逗号 / 空白分隔；留空时行为与原来完全一致，默认不额外信任任何 Host。
+> 详见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#局域网访问设置页报错加载提供方目录失败-settings-are-unavailable-in-this-browser-或-401403issue-4)。
 
 #### 为什么一定要有 token？（这个设计防的是什么）
 
@@ -486,7 +535,7 @@ token 就是这道门槛。实测的完整握手流程：
 
 > ⚠️ **不要把带 token 的链接发到群里或截图公开**。
 > 那串 token 等价于一次登录凭证——谁拿到谁就能访问，且在你本次运行期间一直有效。
-> 真要给别人用，让对方走 `LAN:` 那个地址（仍受同样保护）；
+> 真要给别人用，让对方走控制台打印的 `(LAN: http://<本机IP>:3080/?token=...)` 完整地址（仍受同样保护）；
 > 或者用完直接重启 dsh，旧 token 与旧 cookie 一并作废。
 
 > 补充：上游 dsh 的 README 明确写着 `dsh web --host 0.0.0.0` **是「不支持」的**，
@@ -502,7 +551,8 @@ token 就是这道门槛。实测的完整握手流程：
 | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) | 兼容性矩阵、已验证项与逐条版本变更清单 |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | 故障排查 |
 | [docs/RELEASE_README_SYNC.md](docs/RELEASE_README_SYNC.md) | 发布同步规范（dsh 升级时如何更新本文档） |
-| [docs/UPGRADE_REPORT_0.1.5-rc.2.md](docs/UPGRADE_REPORT_0.1.5-rc.2.md) | 本次升级变更清单（移植内容 / 冲突差异 / 测试结果 / 分支验证 / 隐私清理） |
+| [docs/UPGRADE_REPORT_0.1.5-rc.2.md](docs/UPGRADE_REPORT_0.1.5-rc.2.md) | 历史升级归档（`0.1.1-rc.2 → 0.1.5-rc.2`，不改写） |
+| [docs/UPGRADE_REPORT_0.2.2-rc.5.md](docs/UPGRADE_REPORT_0.2.2-rc.5.md) | 本次升级报告（`0.1.5-rc.2 → 0.2.2-rc.5`：移植内容 / 冲突差异 / Issue #5 / 冒烟与隐私扫描） |
 | [CHANGELOG.md](CHANGELOG.md) | 本项目版本更新日志 |
 
 ## License

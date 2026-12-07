@@ -1,606 +1,159 @@
 # -*- coding: utf-8 -*-
 """
-rebuild-patch.py — 把 brand-patch 从旧 dsh 基线重建到新基线。
+rebuild-patch.py — 以 dsh 上游真实 tarball 为基线，重建 USB-Harness 的 brand-patch。
 
-背景
-----
-USB-Harness 的 brand-patch 早期抄了一段"整文件覆盖"的发行版产物当作补丁：
-补丁文件 = 上游旧版文件 + 少量定制。这带来一个隐蔽且危险的问题 ——
-每次升级 dsh，如果直接沿用旧补丁，就会把上游在新版里做的**全部修复一起回滚**
-（静默地，因为文件照样能加载）。历史事故：升级 0.1.5 时 12 个文件里有 9 个
-只含"纯品牌改名"，却覆盖掉了上游大量功能性修复。
-
-本脚本的做法
-------------
-以"上游新基线"为底，把**意图化的定制清单**重新施加（re-apply）上去：
-  - 品牌改名类：纯字符串替换，在新文件上重做
-  - 逻辑定制类：带锚点的结构化替换（锚点在脚本里显式声明）
-  - 无法自动施加的：报 OUTDATED 错误，要求人工迁移（防止静默丢失定制）
+为什么存在
+----------
+早期 brand-patch 把"上游旧版文件 + 少量定制"整文件存了下来。每次升级 dsh，
+这些快照会把上游新版的全部修复静默回滚。本脚本改为：从上游 tarball 取原始文件，
+把**意图化的定制清单**重新施加（re-apply）一遍；任何锚点未命中都必须报错退出
+（fail-loud），绝不静默跳过。
 
 用法
 ----
-  python .patch-tools/rebuild-patch.py --base 0.1.1-rc.2 --target 0.1.5-rc.2 --diff   # 只报告
-  python .patch-tools/rebuild-patch.py --base 0.1.1-rc.2 --target 0.1.5-rc.2 --write  # 写入 brand-patch
+  python .patch-tools/rebuild-patch.py --base 0.1.5-rc.2 --target 0.2.2-rc.5 --diff   # 报告差异（零差异退出 0）
+  python .patch-tools/rebuild-patch.py --base 0.1.5-rc.2 --target 0.2.2-rc.5 --write  # 写入 brand-patch
+
+上游包在 `.tmp-upstream/pkg/<target>/<pkg>/package/`（已在 .gitignore）；
+缺失时自动从 npmmirror 拉取，失败回退 npmjs。brand-patch 内的每个文件都必须
+存在于对应上游 tarball，否则 dsh_patch_compat_check.py 会报 BLOCK。
 """
 import argparse
+import difflib
 import io
 import os
 import re
 import sys
-import difflib
+import tarfile
+import urllib.request
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = os.path.join(ROOT, ".tmp-upstream")
+PATCH_ROOT = os.path.join(ROOT, "brand-patch", "@deepseek-ai")
+REGISTRIES = ("https://registry.npmmirror.com", "https://registry.npmjs.org")
 
-# 文件名 -> 包名（brand-patch 内的布局：<包名>/<包内相对路径>）
+# 与 brand-patch/@deepseek-ai/ 100% 对应的最终清单。
+# 顺序仅影响日志，不影响产物。
 PATCH_FILES = [
-    "dsh/lib/bin.js",
-    "dsh-app-boot/lib/index.js",
+    "dsh/lib/bin-CwxESKe-.js",
+    "dsh/lib/plugin-DC80YBt4.js",
     "dsh-base/cordis.patch.yml",
-    "dsh-client-connection/lib/client.js",
     "dsh-client-ui-brand-official/lib/client.js",
     "dsh-client-ui-conversation/lib/client.js",
     "dsh-client-ui-permission-presets/lib/client.js",
-    "dsh-client-ui-renderer/lib/client.js",
     "dsh-client-ui-settings-models/lib/client.js",
     "dsh-llm-deepseek/lib/index.js",
     "dsh-skill-badge/lib/index.js",
     "dsh-system-prompt/lib/index.js",
+    "dsh-host-webserver/lib/index.js",
     "dsh-web-app/lib/index.js",
     "dsh-web-app/lib/startup.js",
+    "dsh-web-app/presets/cordis.patch.yml",
     "dsh-web-frontend/dist/favicon.svg",
+    "dsh-web-frontend/dist/favicon-dark.svg",
     "dsh-web-frontend/dist/index.html",
     "dsh-web-frontend/dist/manifest.webmanifest",
 ]
 
 
-def read(p):
-    try:
-        with open(p, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
-    except Exception:
-        return None
+# ---------------------------------------------------------------------------
+# 基础设施
+# ---------------------------------------------------------------------------
+class IntentError(RuntimeError):
+    """定制意图锚点未命中 —— 必须让整个重建失败。"""
 
 
-def upstream(version, rel):
-    parts = rel.split("/")
-    pkg, inner = parts[0], "/".join(parts[1:])
-    return os.path.join(TMP, "pkg", version, pkg, "package", *inner.split("/"))
+def must(condition, message):
+    if not condition:
+        raise IntentError(message)
+
+
+def read(path):
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def ensure_upstream(version, rel):
+    """确保 .tmp-upstream/pkg/<version>/<pkg>/package/<rel> 存在，否则下载解压。"""
+    short = rel.split("/")[0]
+    pkg = "@deepseek-ai/" + short
+    dest = os.path.join(TMP, "pkg", version, pkg)
+    if os.path.isdir(os.path.join(dest, "package")):
+        return
+    errors = []
+    for registry in REGISTRIES:
+        url = "%s/%s/-/%s-%s.tgz" % (registry, pkg, short, version)
+        try:
+            with urllib.request.urlopen(url, timeout=120) as response:
+                data = response.read()
+            os.makedirs(dest, exist_ok=True)
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+                tar.extractall(dest, filter="data")
+            print("   下载 %s@%s <- %s" % (pkg, version, registry))
+            return
+        except Exception as exc:
+            errors.append("%s -> %s: %s" % (registry, type(exc).__name__, exc))
+    raise IntentError("无法获取上游 %s@%s: %s" % (pkg, version, " | ".join(errors)))
+
+
+def upstream_path(version, rel):
+    ensure_upstream(version, rel)
+    short, inner = rel.split("/", 1)
+    pkg = "@deepseek-ai/" + short
+    path = os.path.join(TMP, "pkg", version, pkg, "package", *inner.split("/"))
+    must(os.path.isfile(path), "上游 tarball 缺少文件: %s@%s/%s" % (pkg, version, inner))
+    return path
 
 
 def patch_path(rel):
-    return os.path.join(ROOT, "brand-patch", "@deepseek-ai", *rel.split("/"))
+    return os.path.join(PATCH_ROOT, *rel.split("/"))
+
+
+def replace_once(text, old, new, label):
+    """逐字替换一次；未命中即 fail-loud。"""
+    must(old in text, "%s: 锚点未命中 -> %r" % (label, old[:120]))
+    return text.replace(old, new, 1)
+
+
+def replace_all(text, old, new, label, minimum=1):
+    count = text.count(old)
+    must(count >= minimum, "%s: 期望至少 %d 处，实际 %d 处 -> %r" % (label, minimum, count, old[:120]))
+    return text.replace(old, new)
+
+
+def sub_all(text, pattern, new, label, minimum=1):
+    out, count = re.subn(pattern, new, text)
+    must(count >= minimum, "%s: 正则锚点命中 %d 次（期望 >=%d） -> %s" % (label, count, minimum, pattern))
+    return out
+
+
+def log(rel, message):
+    print("   [%s] %s" % (rel.split("/")[0], message))
 
 
 # ---------------------------------------------------------------------------
-# 定制清单：每条 = (rel, kind, payload)
-#   kind = "sub"    : [(old, new), ...] 纯字符串替换（品牌改名）
-#   kind = "anchor" : [(anchor_before, old_block, new_block), ...] 锚点定位后整体替换
-#   kind = "manual" : 需人工迁移，脚本拒绝自动施加
+# USB 图标（favicon.svg / favicon-dark.svg 共用）
 # ---------------------------------------------------------------------------
-BRAND_SWAPS = [
-    ("DeepSeek Harness", "USB Harness"),
-]
+USB_FAVICON = """<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50" viewBox="0 0 50 50" fill="none" role="img" aria-label="USB Harness">
+  <title>USB Harness</title>
+  <style>
+    .usb-mark { fill: #111827; stroke: #111827; }
+    @media (prefers-color-scheme: dark) { .usb-mark { fill: #f9fafb; stroke: #f9fafb; } }
+  </style>
+  <g class="usb-mark">
+    <circle cx="25" cy="8.5" r="4.5" fill="none" stroke-width="3"/>
+    <path d="M25 13 V31" fill="none" stroke-width="3" stroke-linecap="round"/>
+    <rect x="18.5" y="24" width="13" height="9" rx="2"/>
+    <path d="M25 33 V41 M19 37 L25 41 L31 37" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
+"""
 
 
-def build_manifest(target):
-    """返回 {rel: [(kind, payload), ...]} 形式的定制清单。"""
-    m = {}
-
-    # ---- dsh/lib/bin.js：只有一处品牌改名（其余为上游构建产物差异）----
-    m["dsh/lib/bin.js"] = [
-        ("sub", [("boot a DeepSeek Harness profile", "boot a USB Harness profile")]),
-    ]
-
-    # ---- dsh-app-boot/lib/index.js：FAT32/exFAT 无符号链接回退 + 品牌 ----
-    m["dsh-app-boot/lib/index.js"] = [
-        (
-            "anchor",
-            [
-                # ① import 增加 cpSync
-                (
-                    'import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";',
-                    'import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";',
-                ),
-                # ② ensureSymlink 的文档
-                (
-                    "/** Ensure `link` is a symlink to `target`, replacing a wrong or dangling link; a real directory throws. */",
-                    "/** Ensure `link` resolves to `target`: a symlink where the filesystem supports it, otherwise a real directory copy (FAT32/exFAT). */",
-                ),
-            ],
-        ),
-        # ③ 真实目录视为已就绪（幂等）—— 针对新版符号链接版本做迁移
-        (
-            "block_or_fail",
-            (
-                "symlink-exists-not-link",
-                None,
-            ),
-        ),
-        ("sub", [("The DeepSeek Harness implementation checkout", "The USB Harness implementation checkout")]),
-    ]
-
-    # ---- dsh-base/cordis.patch.yml：解绑官方 provider，改走自定义 OpenAI 兼容网关 ----
-    m["dsh-base/cordis.patch.yml"] = [("yaml_usb_base", None)]
-
-    # ---- 纯品牌改名 ----
-    for rel in [
-        "dsh-client-connection/lib/client.js",
-        "dsh-llm-deepseek/lib/index.js",
-        "dsh-system-prompt/lib/index.js",
-        "dsh-web-app/lib/index.js",
-        "dsh-client-ui-brand-official/lib/client.js",
-    ]:
-        m.setdefault(rel, []).append(("sub", BRAND_SWAPS))
-
-    # ---- dsh-web-app/lib/startup.js：品牌改名 + 放行 --host 0.0.0.0 ----
-    #      上游刻意禁止 0.0.0.0（"would expose remote code execution to the network"），
-    #      但 USB-Harness 的核心场景就是 U 盘插在一台机器上、同局域网其他设备访问，
-    #      因此必须移除该拦截。这是功能性定制，不是品牌改名，不能只按品牌处理。
-    m["dsh-web-app/lib/startup.js"] = [
-        ("sub", BRAND_SWAPS),
-        ("allow_all_interfaces", None),
-    ]
-
-    # ---- dsh-llm-deepseek：provider 显示名改 USB Harness ----
-    m["dsh-llm-deepseek/lib/index.js"] = [
-        ("sub", [
-            # 只改面向用户的 displayName / 展示 name，保留包名与 provider id（协议标识不能动）
-            ('displayName: "DeepSeek"', 'displayName: "USB Harness"'),
-        ]),
-        ("llm_deepseek_name", None),
-    ]
-
-    # ---- dsh-client-ui-renderer：上游已把 DocumentTitle 移出本包（0.1.5 起）----
-    #      定制点消失，补丁改为"仅承载品牌替换"；若上游重新引入则本项会报错提示人工处理。
-    m["dsh-client-ui-renderer/lib/client.js"] = [("document_title_recheck", None)]
-
-    # ---- dsh-client-ui-brand-official：自绘 USB 图标（去 FishLogo 依赖）----
-    m["dsh-client-ui-brand-official/lib/client.js"].append(("usb_brand_icon", None))
-
-    # ---- dsh-client-ui-conversation：抹掉 "预览版" 角标 ----
-    m["dsh-client-ui-conversation/lib/client.js"] = [("hero_preview_badge", None)]
-
-    # ---- dsh-client-ui-permission-presets：权限预设名本地化修复 ----
-    m["dsh-client-ui-permission-presets/lib/client.js"] = [("permission_preset_i18n", None)]
-
-    # ---- dsh-client-ui-settings-models：无内置 provider 时直接弹自定义网关表单 ----
-    m["dsh-client-ui-settings-models/lib/client.js"] = [("onboarding_custom_provider", None)]
-
-    # ---- dsh-skill-badge：品牌改名（含 "powered by dsh"）----
-    m["dsh-skill-badge/lib/index.js"] = [
-        ("sub", [
-            ("powered by dsh", "powered by USB Harness"),
-            ("produced with DeepSeek Harness", "produced with USB Harness"),
-            ("asks for a dsh badge, powered-by-dsh attribution, or a reusable dsh badge",
-             "asks for a USB Harness badge, powered-by-USB-Harness attribution, or a reusable USB Harness badge"),
-            ("produced with USB Harness", "produced with USB Harness"),
-        ]),
-    ]
-
-    # ---- web frontend：标题 / manifest / favicon / crypto.randomUUID 兜底 ----
-    m["dsh-web-frontend/dist/index.html"] = [("web_index_html", None)]
-    m["dsh-web-frontend/dist/manifest.webmanifest"] = [("web_manifest", None)]
-    m["dsh-web-frontend/dist/favicon.svg"] = [("web_favicon", None)]
-
-    return m
-
-
-# ---------------------------------------------------------------------------
-# 各"结构化定制"的具体施加逻辑
-# ---------------------------------------------------------------------------
-def apply_base_yaml(text, log):
-    """dsh-base/cordis.patch.yml —— 4 处定制。"""
-    out = text
-
-    # ① agent-default-model: 不再默认指向官方 provider
-    old = "    - id: agent-default-model\n      name: '@deepseek-ai/dsh-agent-default-model'\n      config:\n        provider: deepseek-official\n"
-    new = (
-        "    # USB Harness: 默认不指向任何内置 provider（占位值），用户首次在模型页配置\n"
-        "    # 自定义 OpenAI 兼容网关并在模型选择器里选定真实模型后，会覆盖此默认。\n"
-        "    - id: agent-default-model\n      name: '@deepseek-ai/dsh-agent-default-model'\n      config:\n        provider: pi-ai\n"
-    )
-    if old in out:
-        out = out.replace(old, new, 1)
-        log("① agent-default-model provider -> pi-ai")
-    elif "provider: pi-ai" in out:
-        log("① agent-default-model 已是 pi-ai（跳过）")
-    else:
-        log("① !! 未命中 agent-default-model 锚点")
-
-    # ② model: deepseek-* -> default（占位）
-    m = re.search(r"(    - id: agent-default-model\n.*?\n      config:\n        provider: pi-ai\n        model: )(\S+)", out, re.S)
-    if m and m.group(2).startswith("deepseek"):
-        out = out[:m.start(2)] + "default" + out[m.end(2):]
-        log("② agent-default-model model -> default")
-    else:
-        log("② agent-default-model model 已是占位（跳过）")
-
-    # ③ web.searchProvider 解绑
-    old = "        searchProvider: deepseek-official\n"
-    new = "        searchProvider: ''\n"
-    if old in out:
-        out = out.replace(old, new, 1)
-        log("③ web.searchProvider -> ''")
-    else:
-        log("③ web.searchProvider 已解绑（跳过）")
-
-    # ④ 官方 DeepSeek 相关行禁用
-    for row_id in ["web-search-deepseek", "llm-deepseek"]:
-        anchor = "    - id: %s\n" % row_id
-        idx = out.find(anchor)
-        if idx < 0:
-            log("④ !! 未找到 %s 行" % row_id)
-            continue
-        # 在该行的 name 之后插入 disabled: true（若尚未存在）
-        tail = out[idx:idx + 600]
-        if re.search(r"\n      disabled: true\n", tail[:tail.find("\n    - id: ", 5) if tail.find("\n    - id: ", 5) > 0 else len(tail)]):
-            log("④ %s 已 disabled（跳过）" % row_id)
-            continue
-        nl = out.index("\n", out.index("name:", idx))
-        comment = ""
-        if row_id == "llm-deepseek":
-            comment = (
-                "    # USB Harness: 禁用官方 DeepSeek 适配器，模型配置仅保留自定义 OpenAI 兼容网关。\n"
-            )
-            # 注释插到该行之前
-            line_start = out.rfind("\n", 0, idx) + 1
-            out = out[:line_start] + comment + out[line_start:]
-            nl = out.index("\n", out.index("name:", idx + len(comment)))
-        out = out[:nl] + "\n      disabled: true" + out[nl:]
-        log("④ %s -> disabled: true" % row_id)
-
-    return out
-
-
-def apply_app_boot(text, log):
-    """dsh-app-boot：FAT32/exFAT 无符号链接 → 目录复制回退。
-
-    上游 0.1.5 把 ensureSymlink 重构成了 "module proxy 记录" 机制：
-    非符号链接的目录只有在带 dsh.moduleFallback.targets 记录时才会被接管，
-    否则报错。FAT32/exFAT 场景下无符号链接可用，必须保留复制回退，
-    同时让"无记录的普通目录"也能被幂等接受。
-    """
-    out = text
-
-    # ① import 增加 cpSync（锚点用正则，上游会调整 import 名单）
-    if re.search(r'import \{[^}]*\bcpSync\b[^}]*\} from "node:fs";', out):
-        log("① import 已含 cpSync（跳过）")
-    else:
-        m = re.search(r'import \{([^}]*)\} from "node:fs";', out)
-        if m:
-            names = [n.strip() for n in m.group(1).split(",") if n.strip()]
-            names.append("cpSync")
-            names = sorted(set(names))
-            out = out[:m.start(0)] + "import { " + ", ".join(names) + ' } from "node:fs";' + out[m.end(0):]
-            log("① import 增加 cpSync")
-        else:
-            log("① !! import 锚点未命中")
-
-    # ② symlinkSync 失败 → 目录复制回退（锚点兼容 readlinkSync / symlinkPointsTo 两种写法）
-    m = re.search(
-        r"if \(error\.code !== \"EEXIST\" \|\| !lstatSync\(link\)\.isSymbolicLink\(\) \|\| "
-        r"(?:readlinkSync\(link\) !== target|!symlinkPointsTo\(link, target\))\) throw error;",
-        out,
-    )
-    if m:
-        out = out[:m.start(0)] + (
-            "if (error.code !== \"EEXIST\" || !lstatSync(link).isSymbolicLink() || "
-            "(typeof symlinkPointsTo === \"function\" ? !symlinkPointsTo(link, target) : readlinkSync(link) !== target)) {\n"
-            "\t\t\t// 回退:文件系统不支持符号链接(如 FAT32/exFAT)时,复制真实目录代替链接\n"
-            "\t\t\ttry {\n"
-            "\t\t\t\tcpSync(target, link, { recursive: true, force: true, dereference: true, errorOnExist: false });\n"
-            "\t\t\t} catch (copyError) {\n"
-            "\t\t\t\tthrow new Error(`dsh: cannot symlink ${target} -> ${link} (${error.code}); directory copy fallback also failed (${copyError.code}): ${copyError.message}`);\n"
-            "\t\t\t}\n"
-            "\t\t}"
-        ) + out[m.end(0):]
-        log("② symlinkSync 失败 → cpSync 目录复制回退")
-    else:
-        log("② symlinkSync 失败分支已是复制回退或锚点变化")
-
-    # ③ 非符号链接的普通目录 → 视为已就绪（幂等），不抛错
-    #   上游原文（单行）：
-    #     if ((stat.isDirectory() ? readModuleProxyRecord(link) : void 0)?.dsh?.moduleFallback?.targets === void 0) throw new Error(`...`);
-    STMT = (
-        "if ((stat.isDirectory() ? readModuleProxyRecord(link) : void 0)"
-        "?.dsh?.moduleFallback?.targets === void 0) throw new Error("
-        "`dsh: ${link} exists and is not a symlink or dsh-managed module proxy; "
-        "remove it so dsh can manage the installation fallback`);"
-    )
-    if STMT in out:
-        out = out.replace(
-            STMT,
-            "// USB Harness: 无符号链接支持的文件系统（FAT32/exFAT）下，上一轮复制回退留下的\n"
-            "\t\t\t// 真实目录视为已就绪（幂等），不抛错；非目录（普通文件）仍保持上游的 fail-loud。\n"
-            "\t\t\tif ((stat.isDirectory() ? readModuleProxyRecord(link) : void 0)?.dsh?.moduleFallback?.targets === void 0) {\n"
-            "\t\t\t\tif (!stat.isDirectory()) throw new Error(`dsh: ${link} exists and is not a symlink or dsh-managed module proxy; remove it so dsh can manage the installation fallback`);\n"
-            "\t\t\t\treturn;\n"
-            "\t\t\t}",
-            1,
-        )
-        log("③ 普通真实目录 → 视为已就绪（幂等）")
-    elif "USB Harness: 无符号链接支持的文件系统" in out:
-        log("③ 普通真实目录幂等分支已存在（跳过）")
-    else:
-        log("③ !! 普通真实目录锚点未命中")
-    return out
-
-
-def apply_brand_icon(text, log):
-    """dsh-client-ui-brand-official：自绘 USB 图标，去掉 FishLogo 依赖。"""
-    out = text
-    # 删除 primitives 依赖（仅当不再被引用时）
-    m = re.search(r"\t\tlet _deepseek_ai_dsh_client_ui_primitives = require\(\"@deepseek-ai/dsh-client-ui-primitives\"\);\n", out)
-    if m:
-        probe = out.replace(m.group(0), "")
-        if "_deepseek_ai_dsh_client_ui_primitives" not in probe:
-            out = probe
-            log("① 移除 FishLogo/BrandWordmark 依赖")
-
-    USB_SVG = """		function OfficialBrandMark({ size = 24, className }) {
-			return (0, react_jsx_runtime.jsx)("svg", {
-				width: size,
-				height: size,
-				viewBox: "0 0 24 24",
-				fill: "none",
-				className,
-				"aria-label": "USB Harness",
-				children: [
-					(0, react_jsx_runtime.jsx)("circle", { cx: 12, cy: 5, r: 2.3, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round" }),
-					(0, react_jsx_runtime.jsx)("line", { x1: 12, y1: 7.3, x2: 12, y2: 9.5, stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round" }),
-					(0, react_jsx_runtime.jsx)("rect", { x: 8.6, y: 9.5, width: 6.8, height: 3.1, rx: 1.1, fill: "currentColor", stroke: "none" }),
-					(0, react_jsx_runtime.jsx)("path", { d: "M10 12.6 L10 15.2 L12 18.6 L14 15.2 L14 12.6", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" })
-				]
-			});
-		}"""
-    # 用正则替换整个 OfficialBrandMark 函数体
-    m = re.search(r"\t\tfunction OfficialBrandMark\(\{[\s\S]*?\n\t\t\}", out)
-    if m and "circle\", { cx: 12" not in m.group(0):
-        out = out[:m.start(0)] + USB_SVG + out[m.end(0):]
-        log("② OfficialBrandMark -> 自绘 USB 图标")
-    else:
-        log("② OfficialBrandMark 已是 USB 图标（跳过）")
-
-    USB_NAME = """		function OfficialBrandName() {
-			return (0, react_jsx_runtime.jsx)("span", {
-				children: "USB Harness",
-				style: { fontWeight: 600, letterSpacing: "0.02em" }
-			});
-		}"""
-    m = re.search(r"\t\tfunction OfficialBrandName\(\) \{[\s\S]*?\n\t\t\}", out)
-    if m and '"USB Harness"' not in m.group(0):
-        out = out[:m.start(0)] + USB_NAME + out[m.end(0):]
-        log("③ OfficialBrandName -> 纯文本 USB Harness")
-    else:
-        log("③ OfficialBrandName 已是 USB Harness（跳过）")
-
-    # 清理：primitives 若已无人引用，删除其 require 行（避免 unused require 告警）
-    if "_deepseek_ai_dsh_client_ui_primitives" in out:
-        probe = re.sub(r"\t*let _deepseek_ai_dsh_client_ui_primitives = require\(\"@deepseek-ai/dsh-client-ui-primitives\"\);\n", "", out)
-        if "_deepseek_ai_dsh_client_ui_primitives" not in probe:
-            out = probe
-            log("④ 清理无用的 primitives 引用")
-    return out
-
-
-def apply_hero_preview(text, log):
-    """dsh-client-ui-conversation：抹掉 "Preview / 预览版" 角标。"""
-    out = text
-    n = 0
-    for old, new in [('"hero.preview": "预览版"', '"hero.preview": ""'),
-                     ('"hero.preview": "Preview"', '"hero.preview": ""')]:
-        if old in out:
-            out = out.replace(old, new)
-            n += 1
-    if n:
-        log("① hero.preview 文案置空 ×%d" % n)
-    else:
-        log("① hero.preview 已置空（跳过）")
-
-    # 移除渲染 previewBadge 的那个 span（若仍存在）
-    m = re.search(
-        r"\n\t*\(0, react_jsx_runtime\.jsx\)\(\"span\", \{\n\t*className: HeroShell_module_css_default\.previewBadge,\n\t*children: t\(\"hero\.preview\"\)\n\t*\}\),?",
-        out,
-    )
-    if m:
-        out = out[:m.start(0)] + out[m.end(0):]
-        log("② 移除 previewBadge 渲染节点")
-    else:
-        log("② previewBadge 节点已移除（跳过）")
-    return out
-
-
-def apply_permission_i18n(text, log):
-    """dsh-client-ui-permission-presets：预设名走 i18n（修上游硬编码英文）。"""
-    out = text
-
-    old_fn = """		function displayPermissionPreset(value, name) {
-			return value === "danger-full-access" ? "Full access" : displayPresetName(name);
-		}"""
-    new_fn = """		function displayPermissionPreset(value, name, t) {
-			if (value === "danger-full-access" || name === "danger-full-access") return t("preset.fullAccess");
-			if (value === "read-only" || name === "read-only" || value === "danger-read-only") return t("preset.readOnly");
-			if (value === "workspace-write" || name === "workspace-write" || value === "danger-workspace-write") return t("preset.workspaceWrite");
-			return displayPresetName(name);
-		}"""
-    if old_fn in out:
-        out = out.replace(old_fn, new_fn, 1)
-        log("① displayPermissionPreset 接入 i18n")
-    elif "preset.fullAccess" in out:
-        log("① displayPermissionPreset 已接入 i18n（跳过）")
-    else:
-        log("① !! displayPermissionPreset 锚点未命中")
-
-    # 词典补齐：仅在没有该 key 时插入（上游可能已自带，重复 key 会让后者覆盖前者）
-    def ensure_key(text, anchor, lines, label):
-        if '"_presetprobe"' in text:
-            return text
-        # 逐个 key 检查，缺哪个补哪个
-        missing = [ln for ln in lines if ln.split(":")[0].strip() not in text]
-        if not missing:
-            log("%s 已齐备（跳过）" % label)
-            return text
-        if anchor in text:
-            text = text.replace(anchor, anchor + "\n" + "\n".join(missing), 1)
-            log("%s 补齐 %d 项" % (label, len(missing)))
-        else:
-            log("%s !! 锚点未命中" % label)
-        return text
-
-    out = ensure_key(out, '			"unavailable": "不可用",',
-                     ['			"preset.readOnly": "只读",',
-                      '			"preset.workspaceWrite": "工作区可写",',
-                      '			"preset.fullAccess": "完全访问",'], "② zh 词典")
-    out = ensure_key(out, '			"unavailable": "Unavailable",',
-                     ['			"preset.readOnly": "Read Only",',
-                      '			"preset.workspaceWrite": "Workspace Write",',
-                      '			"preset.fullAccess": "Full access",'], "③ en 词典")
-
-    # 调用点补 t 参数
-    pairs = [
-        ("function permissionDefaultOf(view, schema) {", "function permissionDefaultOf(view, schema, t) {"),
-        ("displayPermissionPreset(choice.value, described)", "displayPermissionPreset(choice.value, described, t)"),
-        ("displayPermissionPreset(choice.value, choice.value)", "displayPermissionPreset(choice.value, choice.value, t)"),
-        ("constructor(describeFace, api, schema) {", "constructor(describeFace, api, schema, t) {"),
-        ("const resolved = permissionDefaultOf(view, this.schema);", "const resolved = permissionDefaultOf(view, this.schema, this.t);"),
-        ("label: displayPermissionPreset(option.value, option.name),", "label: displayPermissionPreset(option.value, option.name, t),"),
-    ]
-    n = 0
-    for old, new in pairs:
-        if old in out and new not in out:
-            out = out.replace(old, new)
-            n += 1
-    log("④ 调用点补 t 参数 ×%d" % n)
-
-    # controller 保存 t
-    if "this.t = t;" not in out:
-        anchor = "\t\t\t\tthis.schema = schema;"
-        if anchor in out:
-            out = out.replace(anchor, anchor + "\n\t\t\t\tthis.t = t;", 1)
-            log("⑤ controller 保存 t")
-    # 构造处传 t
-    if 'ctx.locale.bind("settings.permission")' not in out:
-        anchor = "const controller = new PermissionPresetSettingsController(ctx.settingsScope.describe(), connection.api, ctx.settingsSchema);"
-        if anchor in out:
-            out = out.replace(
-                anchor,
-                'const permissionT = ctx.locale.bind("settings.permission");\n'
-                "			const controller = new PermissionPresetSettingsController(ctx.settingsScope.describe(), connection.api, ctx.settingsSchema, permissionT);",
-                1,
-            )
-            log("⑥ 构造处注入 locale 绑定")
-    return out
-
-
-def apply_onboarding(text, log):
-    """dsh-client-ui-settings-models：无内置 provider 时直接弹自定义网关表单 + 文案改写。"""
-    out = text
-
-    # ① complete() 触发条件去掉 adapter-absent
-    old = 'if (readiness.kind === "adapter-absent" || readiness.kind === "provider-ready" || readiness.kind === "unavailable") complete();'
-    new = 'if (readiness.kind === "provider-ready" || readiness.kind === "unavailable") complete();'
-    if old in out:
-        out = out.replace(old, new, 1)
-        log("① complete() 条件去掉 adapter-absent")
-    else:
-        log("① complete() 条件已调整（跳过）")
-
-    # ② adapter-absent → 直接渲染自定义 provider 表单
-    if "CustomProviderCard, {\n\t\t\t\t\t\t\ttaken," not in out and "USB Harness: 无内置 deepseek-official 提供方" not in out:
-        anchor = "\t\t\t(0, react.useEffect)(() => {\n\t\t\t\t" + new + "\n\t\t\t}, [complete, readiness.kind]);"
-        if anchor in out:
-            block = anchor + """
-			// USB Harness: 无内置 deepseek-official 提供方（adapter-absent）→ 直接弹出「自定义 OpenAI 兼容网关」表单
-			if (readiness.kind === "adapter-absent") {
-				const taken = state.rows.map((row) => row.entry.provider);
-				const protocols = protocolChoices(state.namespaces.get("llm-pi-ai"), schema);
-				const revision = state.namespaces.get("llm-pi-ai")?.revision ?? 0;
-				const finishCustom = (changed) => {
-					if (!changed) {
-						complete();
-						return;
-					}
-					controller.load();
-				};
-				return (0, react_jsx_runtime.jsxs)(OnboardingModal, {
-					title: t("onboardingTitle"),
-					children: [(0, react_jsx_runtime.jsx)("p", {
-						className: DeepSeekOnboardingDialog_module_css_default.description,
-						children: t("onboardingDescription")
-					}), (0, react_jsx_runtime.jsx)("div", {
-						className: DeepSeekOnboardingDialog_module_css_default.editor,
-						children: (0, react_jsx_runtime.jsx)(CustomProviderCard, {
-							taken,
-							protocols,
-							revision,
-							api,
-							t,
-							readOnly: !state.writable,
-							onClose: finishCustom
-						})
-					})]
-				});
-			}"""
-            out = out.replace(anchor, block, 1)
-            log("② adapter-absent 分支已插入")
-        else:
-            log("② !! use() 锚点未命中")
-    else:
-        log("② adapter-absent 分支已存在（跳过）")
-
-    # ③ switch 中删除 case "adapter-absent"
-    old = '\t\t\t\tcase "adapter-absent":\n'
-    if old in out:
-        out = out.replace(old, "", 1)
-        log("③ switch 中移除 case adapter-absent")
-    else:
-        log("③ switch 已无 adapter-absent（跳过）")
-
-    # ④ 文案（内测声明 → 欢迎；onboarding 描述 → 自定义网关）
-    swaps = [
-        ("welcomeTitle: \"Internal Testing Notice\"", "welcomeTitle: \"Welcome\""),
-        ("welcomeTitle: \"内测声明\"", "welcomeTitle: \"欢迎使用\""),
-        ("onboardingTitle: \"Add an API key to get started\"", "onboardingTitle: \"Connect an OpenAI-compatible endpoint\""),
-        ("onboardingDescription: \"Configure the official DeepSeek provider to start building.\"",
-         "onboardingDescription: \"Connect a custom OpenAI-compatible endpoint to start building.\""),
-        ("onboardingTitle: \"添加一个 API Key 开始使用\"", "onboardingTitle: \"连接一个 OpenAI 兼容网关\""),
-        ("onboardingDescription: \"配置 DeepSeek 官方模型，即可开始使用。\"",
-         "onboardingDescription: \"连接自定义 OpenAI 兼容网关，即可开始使用。\""),
-    ]
-    n = 0
-    for old_s, new_s in swaps:
-        if old_s in out:
-            out = out.replace(old_s, new_s)
-            n += 1
-
-    # welcomeBody：中英各一段，统一换成简洁的 USB Harness 描述
-    ZH_BODY = "USB Harness 是一款基于插件的 AI 智能体框架，支持自定义 OpenAI 兼容网关。欢迎提出反馈建议，帮助我们持续改进。"
-    EN_BODY = ("USB Harness is a plugin-based AI agent framework with custom OpenAI-compatible "
-               "endpoint support. We welcome your feedback to help us keep improving.")
-    for label, body in (("zh", ZH_BODY), ("en", EN_BODY)):
-        pat = re.compile(r'(welcomeBody: )"((?:[^"\\]|\\.)*)"')
-        target = None
-        for m in pat.finditer(out):
-            seg = m.group(2)
-            if label == "zh" and ("内测" in seg or "Harness 目前的 0.1" in seg):
-                target = m
-                break
-            if label == "en" and "DeepSeek Harness" in seg and "remains in testing" in seg:
-                target = m
-                break
-        if target:
-            out = out[:target.start(2)] + body + out[target.end(2):]
-            n += 1
-
-    log("④ 文案改写 ×%d" % n)
-    return out
-
-
-HTML_SNIPPET = """    <script>
+HTML_POLYFILL = """    <script>
       // USB Harness: 兼容非安全上下文（如通过局域网 IP 访问）下 crypto.randomUUID 不可用。
       // 用始终可用的 getRandomValues 实现 RFC4122 v4 兜底，避免 "crypto.randomUUID is not a function"。
       if (typeof crypto !== "undefined" && typeof crypto.randomUUID !== "function") {
@@ -618,171 +171,544 @@ HTML_SNIPPET = """    <script>
 """
 
 
-def apply_web_index(text, log):
-    """dsh-web-frontend/dist/index.html：标题 + crypto.randomUUID 兜底 + 相对路径修正。"""
-    out = text
-    if "<title>DeepSeek Harness</title>" in out:
-        out = out.replace("<title>DeepSeek Harness</title>", "<title>USB Harness</title>", 1)
-        log("① <title> -> USB Harness")
-    else:
-        log("① <title> 已是 USB Harness（跳过）")
-
-    if "crypto.randomUUID is not a function" not in out:
-        anchor = '    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />\n'
-        if anchor in out:
-            out = out.replace(anchor, anchor + HTML_SNIPPET, 1)
-            log("② crypto.randomUUID 兜底脚本已注入")
-        else:
-            m = re.search(r'(    <link rel="icon"[^>]*>\n)', out)
-            if m:
-                out = out[:m.end(1)] + HTML_SNIPPET + out[m.end(1):]
-                log("② crypto.randomUUID 兜底脚本已注入（宽松锚点）")
-            else:
-                log("② !! 找不到 icon 锚点")
-    else:
-        log("② crypto.randomUUID 兜底已存在（跳过）")
-
-    # 资源引用改绝对路径（USB-Harness 经 /assets 提供，相对路径在 /session/xxx 下会 404）
-    n = 0
-    for a, b in [('href="./manifest.webmanifest"', 'href="/manifest.webmanifest"'),
-                 ('href="./favicon.svg"', 'href="/favicon.svg"'),
-                 ('src="./assets/', 'src="/assets/'),
-                 ('href="./assets/', 'href="/assets/')]:
-        if a in out:
-            out = out.replace(a, b)
-            n += 1
-    log("③ 静态资源绝对路径 ×%d" % n)
-    return out
-
-
-def apply_allow_all_interfaces(text, log):
-    """移除上游对 --host 0.0.0.0 的安全拦截。
-
-    上游理由：绑定全网卡会把远程代码执行暴露到网络上，故刻意禁止。
-    USB-Harness 的理由：本项目的核心使用场景就是 U 盘插在一台机器、同网段其他设备
-    用局域网 IP 访问，因此必须放行。该拦截是一行 program.error 语句，逐字匹配删除；
-    若上游改了措辞或换了实现方式，这里必须报错而不是静默放过。
-    """
-    STMT = ('\t\tif (options.host === "0.0.0.0") program.error("error: --host 0.0.0.0 '
-            'is intentionally not supported yet for safety: it would expose remote code '
-            'execution to the network; use 127.0.0.1 instead");\n')
-    if STMT in text:
-        text = text.replace(STMT, "\t\t// USB Harness: 放行 0.0.0.0 —— 本项目按 U 盘 / 局域网 \n"
-                                  "\t\t// 共享场景设计，需允许同网段设备访问（上游默认禁止）。\n", 1)
-        log("已移除 --host 0.0.0.0 拦截（USB Harness 必需）")
-        return text
-
-    # 已经处理过（幂等）
-    if "USB Harness: 放行 0.0.0.0" in text:
-        log("0.0.0.0 拦截已移除（跳过）")
-        return text
-
-    # 逐字未命中 —— 上游可能改了措辞/重构。必须失败，不能静默放过。
-    if "0.0.0.0" in text:
-        m = re.search(r'[^\n]*0\.0\.0\.0[^\n]*', text)
-        log("!! !! 拦截语句未逐字命中，但文件里仍有 0.0.0.0 相关代码，需人工核对：")
-        log("       %s" % (m.group(0).strip()[:160] if m else ""))
-        raise RuntimeError("allow_all_interfaces: %s 的 0.0.0.0 拦截未能移除" % "startup.js")
-    log("上游已不再拦截 0.0.0.0（定制点自动失效，无需改动）")
+# ---------------------------------------------------------------------------
+# 单个文件的定制意图
+# ---------------------------------------------------------------------------
+def patch_cli_bin(text, rel):
+    text = replace_all(text, "DeepSeek Harness", "USB Harness", rel + ": CLI 品牌")
     return text
+
+
+def patch_base_yaml(text, rel):
+    # ① agent-default-model：沿用 0.1.5-rc.2.7 的 CEO 决策 —— provider: deepseek / model: deepseek-chat。
+    #    严禁 pi-ai 占位符（它会报 NO_ADAPTER，看似程序坏掉）。
+    old = "        provider: deepseek-official\n        model: deepseek-flash\n"
+    new = (
+        "        # USB Harness: 沿用 0.1.5-rc.2.7 决策 —— 默认 provider 名叫 deepseek，\n"
+        "        # 但不给它任何路由：没有凭据就没有通道。用户首次在 Web「设置 → 模型」\n"
+        "        # 配好自定义 OpenAI 兼容网关并选定模型后，会覆盖此默认。\n"
+        "        # 严禁回退到已被淘汰的 pi-ai 占位符（NO_ADAPTER 误导性报错）。\n"
+        "        provider: deepseek\n"
+        "        model: deepseek-chat\n"
+    )
+    text = replace_once(text, old, new, rel + ": agent-default-model")
+    log(rel, "agent-default-model -> provider: deepseek / model: deepseek-chat")
+
+    # ② web.searchProvider：保持无官方源。上游可能新增指向官方的键，必须改成空。
+    web_anchor = "    - id: web\n      name: '@deepseek-ai/dsh-web'\n      config:\n"
+    must(web_anchor in text, rel + ": web 行锚点未命中")
+    block_start = text.index(web_anchor)
+    next_row = text.find("\n    - id: ", block_start + len(web_anchor))
+    block_end = next_row if next_row > 0 else len(text)
+    block = text[block_start:block_end]
+    if "searchProvider:" in block:
+        block = sub_all(block, r"(        searchProvider:\s*)\S+", r"\1''", rel + ": web.searchProvider")
+    else:
+        block = replace_once(
+            block, "      config:\n",
+            "      config:\n        # USB Harness: 不绑定任何内置官方搜索源。\n        searchProvider: ''\n",
+            rel + ": web.searchProvider 注入",
+        )
+    text = text[:block_start] + block + text[block_end:]
+    log(rel, "web.searchProvider 为空（不指向官方源）")
+
+    # ③ 禁用官方 DeepSeek 通道适配器与 deepseek-account。
+    #    证据：全量 0.2.2-rc.5 @deepseek-ai 包中唯一强注入 deepseekAccount 的插件是
+    #    dsh-client-product-analytics，它在 dsh-web-app/cordis.patch.yml 中仅在
+    #    profileContext.name === 'desktop' 时启用；USB-Harness 只跑 web / headless，
+    #    故禁用 deepseek-account 不会造成启动失败。dsh-llm-deepseek 与
+    #    dsh-web-search-deepseek 都用 ctx.get('deepseekAccount')?. 可选访问。
+    rows = [
+        ("web-search-deepseek", "    # USB Harness: 禁用官方 DeepSeek 搜索通道，Web 搜索走自定义网关。\n"),
+        ("web-deepseek-api", "    # USB Harness: 禁用官方 DeepSeek Search/Fetch API 通道。\n"),
+        ("deepseek-account", "    # USB Harness: 禁用官方 DeepSeek 账号通道；唯一强依赖它的\n"
+                             "    # product-analytics 仅在 desktop profile 启用，USB-Harness 不用该 profile。\n"),
+        ("llm-deepseek", "    # USB Harness: 禁用官方 DeepSeek 适配器，模型配置仅保留自定义 OpenAI 兼容网关。\n"),
+        ("llm-deepseek-account", "    # USB Harness: 禁用官方 DeepSeek 账号适配器。\n"),
+    ]
+    for row_id, comment in rows:
+        anchor = "    - id: %s\n" % row_id
+        must(anchor in text, "%s: 缺少 %s 行" % (rel, row_id))
+        idx = text.index(anchor)
+        tail_end = text.find("\n    - id: ", idx + len(anchor))
+        tail_end = tail_end if tail_end > 0 else len(text)
+        block = text[idx:tail_end]
+        if re.search(r"^\s*disabled:\s*true\s*$", block, re.M):
+            log(rel, "%s 已 disabled（跳过）" % row_id)
+            continue
+        name_at = block.find("      name:")
+        must(name_at >= 0, "%s: %s 行缺少 name" % (rel, row_id))
+        name_end = block.index("\n", name_at)
+        block = block[:name_end + 1] + "      disabled: true\n" + block[name_end + 1:]
+        line_start = text.rfind("\n", 0, idx) + 1
+        text = text[:line_start] + comment + text[line_start:]
+        text = text[:idx + len(comment)] + block + text[tail_end + len(comment):]
+        log(rel, "%s -> disabled: true" % row_id)
+
+    # ④ 保留 llm-pi-ai / session-log-deepseek / plugin-package-inventory-deepseek 与上游一致。
+    for row_id in ("llm-pi-ai", "session-log-deepseek", "plugin-package-inventory-deepseek"):
+        must("    - id: %s\n" % row_id in text, "%s: 上游缺少 %s，需人工确认" % (rel, row_id))
+    return text
+
+
+def patch_brand_official(text, rel):
+    # 0.2.2 的 OfficialBrandMark/Name 使用 primitives.FishLogo / BrandWordmark。
+    # 改为自绘 USB SVG + 纯文本，并移除不再使用的 primitives 依赖。
+    mark = "function OfficialBrandMark({size}){return(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.FishLogo,{size})}"
+    usb_mark = (
+        "function OfficialBrandMark({size=24,className}){return(0,react_jsx_runtime.jsx)(`svg`,"
+        "{width:size,height:size,viewBox:`0 0 24 24`,fill:`none`,className,\"aria-label\":`USB Harness`,"
+        "children:[(0,react_jsx_runtime.jsx)(`circle`,{cx:12,cy:5,r:2.3,fill:`none`,stroke:`currentColor`,strokeWidth:2}),"
+        "(0,react_jsx_runtime.jsx)(`line`,{x1:12,y1:7.3,x2:12,y2:9.5,stroke:`currentColor`,strokeWidth:2}),"
+        "(0,react_jsx_runtime.jsx)(`rect`,{x:8.6,y:9.5,width:6.8,height:3.1,rx:1.1,fill:`currentColor`}),"
+        "(0,react_jsx_runtime.jsx)(`path`,{d:`M10 12.6 L10 15.2 L12 18.6 L14 15.2 L14 12.6`,fill:`none`,stroke:`currentColor`,strokeWidth:2,strokeLinejoin:`round`})]})}"
+    )
+    text = replace_once(text, mark, usb_mark, rel + ": OfficialBrandMark")
+    name = "function OfficialBrandName(){return(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.BrandWordmark,{includeMark:false})}"
+    usb_name = (
+        "function OfficialBrandName(){return(0,react_jsx_runtime.jsx)(`span`,"
+        "{children:`USB Harness`,style:{fontWeight:600,letterSpacing:`0.02em`}})}"
+    )
+    text = replace_once(text, name, usb_name, rel + ": OfficialBrandName")
+    text = replace_once(
+        text,
+        'let _deepseek_ai_dsh_client_ui_primitives=require("@deepseek-ai/dsh-client-ui-primitives");',
+        "",
+        rel + ": 移除 FishLogo 依赖",
+    )
+    must("_deepseek_ai_dsh_client_ui_primitives" not in text, rel + ": primitives 引用未清理干净")
+    log(rel, "USB SVG 品牌标记 + USB Harness 文本；不依赖 FishLogo")
+    return text
+
+
+def patch_conversation(text, rel):
+    # ① 所有语种的 hero.preview 文案置空（0.2.2 增加到 9 种语言）。
+    text = sub_all(text, r"(\"hero\.preview\":`)[^`]*(`)", r"\1\2", rel + ": hero.preview 文案", minimum=1)
+    # ② 移除渲染 previewBadge 的 span（0.2.2 单行 esbuild 写法）。
+    badge = ',(0,react_jsx_runtime.jsx)(`span`,{className:HeroShell_module_css_default.previewBadge,children:t(`hero.preview`)})'
+    text = replace_once(text, badge, "", rel + ": previewBadge 渲染节点")
+    log(rel, "去除 Preview / 预览版 角标（全语种 + 渲染节点）")
+    return text
+
+
+def patch_permission(text, rel):
+    # 0.2.2 自带 PRESET_LABEL_KEYS + i18n；只需让默认预设的 label 也走 t，
+    # 并把中文词典改成任务要求的「只读 / 工作区可写 / 完全访问」。
+    text = replace_all(text, "仅可查看", "只读", rel + ": zh 只读", minimum=1)
+    text = replace_all(text, "工作区内修改", "工作区可写", rel + ": zh 工作区可写", minimum=1)
+    text = replace_all(text, "完全权限", "完全访问", rel + ": zh 完全访问", minimum=1)
+
+    text = replace_once(
+        text,
+        "function permissionDefaultOf(view,catalog){",
+        "function permissionDefaultOf(view,catalog,t){",
+        rel + ": permissionDefaultOf 接 t",
+    )
+    text = replace_once(
+        text,
+        "label:displayPermissionPreset(option.value,option.name)",
+        "label:displayPermissionPreset(option.value,option.name,t)",
+        rel + ": 默认预设 label 走 t",
+    )
+    text = replace_once(
+        text,
+        "const resolved=permissionDefaultOf(view,catalog);",
+        "const t=this.ctx.locale.bind(PERMISSION_SETTINGS_NS);const resolved=permissionDefaultOf(view,catalog,t);",
+        rel + ": derive() 注入 locale 绑定",
+    )
+    # 防呆：不能出现未声明的 t（上面的 const t 只在该函数体内）
+    must("permissionDefaultOf(view,catalog,t)" in text, rel + ": t 未透传")
+    log(rel, "权限预设中文化（只读 / 工作区可写 / 完全访问），无未声明变量")
+    return text
+
+
+def patch_settings_models(text, rel):
+    # ① 品牌文案：所有语种中的 "DeepSeek Harness" 改为 "USB Harness"。
+    text = replace_all(text, "DeepSeek Harness", "USB Harness", rel + ": 品牌文案")
+
+    # ② onboarding：把官方 provider 引导改成自定义 OpenAI 兼容网关（所有语种统一文案）。
+    welcome_body = (
+        "USB Harness is a plugin-based AI agent framework with custom OpenAI-compatible "
+        "endpoint support. We welcome your feedback to help us keep improving."
+    )
+    for key, value, label in [
+        ("welcomeTitle", "Welcome", "欢迎标题"),
+        ("welcomeBody", welcome_body, "欢迎正文"),
+        ("onboardingTitle", "Connect an OpenAI-compatible endpoint", "引导标题"),
+        ("onboardingDescription", "Connect a custom OpenAI-compatible endpoint to start building.", "引导正文"),
+    ]:
+        pattern = r"(%s\"?\s*:\s*)`[^`]*`" % key
+        text = sub_all(text, pattern, lambda m, v=value: m.group(1) + "`" + v + "`", rel + ": " + label)
+
+    # ③ adapter-absent（官方通道已禁用）：直接弹自定义网关表单。
+    effect_old = (
+        "if(!automatic&&!explicit||readiness.kind===`adapter-absent`||!explicit&&readiness.kind===`provider-ready`||readiness.kind===`unavailable`)complete()"
+    )
+    effect_new = "if(!automatic&&!explicit||!explicit&&readiness.kind===`provider-ready`||readiness.kind===`unavailable`)complete()"
+    text = replace_once(text, effect_old, effect_new, rel + ": complete() 条件")
+
+    switch_old = "switch(readiness.kind){case`loading`:case`adapter-absent`:case`unavailable`:return null;"
+    switch_new = "switch(readiness.kind){case`loading`:case`unavailable`:return null;"
+    text = replace_once(text, switch_old, switch_new, rel + ": switch 移除 adapter-absent")
+
+    anchor = "if(!automatic&&!explicit)return null;switch(readiness.kind){"
+    must(anchor in text, rel + ": onboarding 插入锚点未命中")
+    custom_branch = """if(!automatic&&!explicit)return null;
+	// USB Harness: 官方 provider 已全部禁用（adapter-absent）→ 直接弹出「自定义 OpenAI 兼容网关」表单
+	if(readiness.kind===`adapter-absent`){
+		const piAi=state.namespaces.get(`llm-pi-ai`);
+		return (0,react_jsx_runtime.jsxs)(OnboardingModal,{title:t(`onboardingTitle`),children:[
+			(0,react_jsx_runtime.jsx)(`p`,{className:DeepSeekOnboardingDialog_module_css_default.description,children:t(`onboardingDescription`)}),
+			(0,react_jsx_runtime.jsx)(`div`,{className:DeepSeekOnboardingDialog_module_css_default.editor,children:(0,react_jsx_runtime.jsx)(CustomProviderCard,{
+				taken:state.rows.map(row=>row.entry.provider),
+				protocols:protocolChoices(piAi,schema),
+				reasoningLevels:reasoningLevelChoices(piAi,schema),
+				revision:piAi?.revision??0,
+				operations,t,
+				readOnly:!state.writable,
+				onClose:changed=>{if(!changed){complete();return}controller.load()},
+				onBusyChange:()=>{}
+			})})
+		]});
+	}
+	switch(readiness.kind){"""
+    text = replace_once(text, anchor, custom_branch, rel + ": adapter-absent 分支")
+    log(rel, "欢迎文案 USB Harness；无内置官方提供方时引导自定义 OpenAI 兼容网关")
+    return text
+
+
+def patch_llm_deepseek(text, rel):
+    text = replace_all(text, "DeepSeek Harness", "USB Harness", rel + ": 品牌文案")
+    text = replace_once(
+        text,
+        'name: this.dependencies.providerName ?? "DeepSeek"',
+        'name: this.dependencies.providerName ?? "USB Harness"',
+        rel + ": provider 显示名",
+    )
+    log(rel, "用户可见品牌文案改 USB Harness；provider id / 包名保持不变")
+    return text
+
+
+def patch_skill_badge(text, rel):
+    text = replace_all(text, "powered by dsh", "powered by USB Harness", rel + ": powered by")
+    text = replace_all(text, "DeepSeek Harness", "USB Harness", rel + ": 品牌")
+    text = replace_all(text, "powered-by-dsh", "powered-by-USB-Harness", rel + ": powered-by")
+    text = replace_all(text, "a dsh badge", "a USB Harness badge", rel + ": badge")
+    log(rel, "skill badge 品牌文案 USB Harness")
+    return text
+
+
+def patch_system_prompt(text, rel):
+    text = replace_all(text, "DeepSeek Harness", "USB Harness", rel + ": 品牌文案")
+    log(rel, "system prompt 身份文案 USB Harness")
+    return text
+
+
+def patch_host_webserver(text, rel):
+    guard = (
+        "\t\t\tif (isWildcardAddress(parsed)) throw new Error(`webserver: host ${JSON.stringify(value)} "
+        "is an unspecified (wildcard) address, which is not supported: binding every interface would "
+        "expose remote code execution to the network; bind one concrete IPv4 or IPv6 address of a local "
+        "interface instead`);\n"
+    )
+    text = replace_once(
+        text, guard,
+        "\t\t\t// USB Harness: 放行通配绑定（0.0.0.0 / ::），供 U 盘 / 局域网共享场景使用。\n",
+        rel + ": isWildcardAddress 抛错",
+    )
+    must("isWildcardAddress(parsed)) throw new Error" not in text, rel + ": 通配地址仍在抛错")
+    log(rel, "放行 0.0.0.0 通配绑定（无 isWildcardAddress 抛错）")
+    return text
+
+
+def patch_startup(text, rel):
+    text = replace_once(
+        text,
+        'import { isWildcardHost } from "@deepseek-ai/dsh-host-webserver";\n',
+        'import { networkInterfaces } from "node:os";\n',
+        rel + ": import 替换",
+    )
+    text = replace_all(text, "Serve the DeepSeek Harness browser UI.", "Serve the USB Harness browser UI.", rel + ": 品牌")
+    text = replace_once(
+        text,
+        '"bind address: one concrete IPv4 or IPv6 literal of a local interface; wildcard addresses are rejected"',
+        '"bind address: one IPv4/IPv6 literal of a local interface; 0.0.0.0 binds every interface (USB Harness LAN sharing)"',
+        rel + ": --host 帮助文本",
+    )
+    guard = (
+        '\t\tif (options.host !== void 0 && isWildcardHost(options.host)) program.error(`error: --host ${options.host} '
+        'is an unspecified (wildcard) address, which is not supported: binding every interface would expose remote '
+        'code execution to the network; bind one concrete IPv4 or IPv6 address instead`);\n'
+    )
+    text = replace_once(
+        text, guard,
+        "\t\t// USB Harness: 放行 --host 0.0.0.0 —— 本项目按 U 盘 / 局域网共享场景设计。\n",
+        rel + ": isWildcardHost 报错",
+    )
+    must("isWildcardHost" not in text, rel + ": isWildcardHost 仍在拦截")
+    # LAN 地址进入 webStartup.trustedHosts，由上游 cordis.patch.yml 原样透传给
+    # dsh-client-connection 的 Host/Origin 信任围栏（浏览器用 LAN IP 访问必需）。
+    helper = """/**
+* USB Harness: --host 0.0.0.0 时，把本机所有非回环 IPv4 地址加入信任围栏。
+* 端口不写入：IP 字面量本身不可被 DNS rebinding，且 OS 分配端口在 bind 前不可知。
+*/
+function resolveLanTrustedHosts(bindHost, extra) {
+	const lan = bindHost === "0.0.0.0" ? Object.values(networkInterfaces()).flat().filter((iface) => iface !== void 0 && iface.family === "IPv4" && !iface.internal).map((iface) => iface.address) : [];
+	return [...lan, ...extra];
+}
+"""
+    text = replace_once(text, "/**\n* Parse and provide the Web invocation", helper + "/**\n* Parse and provide the Web invocation", rel + ": LAN 信任 helper")
+    text = replace_once(
+        text, "trustedHosts: options.trustedHost ?? []",
+        "trustedHosts: resolveLanTrustedHosts(options.host ?? \"127.0.0.1\", options.trustedHost ?? [])",
+        rel + ": trustedHosts 注入 LAN 地址",
+    )
+    log(rel, "移除 isWildcardHost 报错；0.0.0.0 时自动信任本机 IPv4 局域网地址")
+    return text
+
+
+def patch_web_app_index(text, rel):
+    # ① 依赖与常量：去掉不再使用的 bindUrlHost/isLoopbackHost，加入 os + 本地常量。
+    text = replace_once(
+        text,
+        'import { bindUrlHost, isLoopbackHost } from "@deepseek-ai/dsh-host-webserver";\n',
+        'import { networkInterfaces } from "node:os";\n',
+        rel + ": import 替换",
+    )
+    text = replace_once(
+        text,
+        'const DSH_WEB_URL = "DSH_WEB_URL";\n',
+        'const DSH_WEB_URL = "DSH_WEB_URL";\n'
+        '/** USB Harness: 本地浏览器始终访问 loopback，即使监听在 0.0.0.0。 */\n'
+        'const LOOPBACK_HOST = "127.0.0.1";\n'
+        '/** 上游 webserver schema 的全网卡绑定字面量。 */\n'
+        'const ALL_INTERFACES_HOST = "0.0.0.0";\n'
+        '/** USB Harness: 承载 LAN 地址与信任 authorities 的运行时服务。 */\n'
+        'const WEB_RUNTIME_SERVICE = "webRuntime";\n',
+        rel + ": 常量注入",
+    )
+
+    # ② 补回 loopback 归一化与 LAN 地址推导（0.2.2 上游移除，这里按 0.1.5-rc.2.7 决策补全）。
+    helpers = """/**
+* USB Harness: 规范本地 URL 必须指向 127.0.0.1，避免 0.0.0.0:port 这种浏览器不可达地址。
+* 上游 getOrigin() 在通配绑定下会返回 http://0.0.0.0:<port>，这里改为 loopback 归一化。
+*/
+function localWebUrl(ctx) {
+	const server = ctx.get("webServer");
+	if (server?.port === void 0) throw new Error("web-app: webServer service missing while resolving Web runtime");
+	const scheme = server.protocol === "https:" ? "https" : "http";
+	return `${scheme}://${LOOPBACK_HOST}:${String(server.port)}`;
+}
+/**
+* USB Harness: 0.0.0.0 绑定时推导所有本机非回环 IPv4 地址。
+* 返回 port-less IP 字面量：既可被 LAN 浏览器作为 Host 信任，又不会引入 DNS rebinding 名称。
+*/
+function resolveLanTrust(bindHost, extra) {
+	const lanAddresses = bindHost === ALL_INTERFACES_HOST ? Object.values(networkInterfaces()).flat().filter((iface) => iface !== void 0 && iface.family === "IPv4" && !iface.internal).map((iface) => iface.address) : [];
+	return { lanAddresses, trustedHosts: [...lanAddresses, ...extra] };
+}
+"""
+    anchor = "/**\n* Dist location is workspace knowledge of this bundle"
+    text = replace_once(text, anchor, helpers + anchor, rel + ": helper 注入")
+
+    # ③ apply()：移除上游的通配地址 throw 与非 loopback 警告，改为提供 webRuntime。
+    old = (
+        '\tif (publicUrl === void 0 && bindUrlHost(boundHost) === void 0) throw new Error(`web-app: bind address ${JSON.stringify(boundHost)} carries an interface zone id, which no URL can express; pass --public-url with the root browsers actually reach it through`);\n'
+        '\tif (ctx.webServer.protocol === "http:" && !isLoopbackHost(boundHost)) console.warn(`dsh web: listening on ${boundHost} over plain HTTP; restrict this port to a trusted proxy or network`);\n'
+    )
+    new = (
+        '\t// USB Harness: 0.0.0.0 / 局域网共享是核心场景，不再因通配绑定抛错或警告。\n'
+        '\tconst runtime = resolveLanTrust(boundHost, []);\n'
+        '\tctx.provide(WEB_RUNTIME_SERVICE, runtime);\n'
+    )
+    text = replace_once(text, old, new, rel + ": 移除通配绑定拦截")
+
+    # ④ 广告 URL：显式 --public-url 优先，否则走 loopback 归一化。
+    text = replace_once(
+        text,
+        "\tconst appRootUrl = () => publicUrl ?? ctx.webServer.getOrigin();\n",
+        "\t// USB Harness: 默认广播 127.0.0.1:<port>（上游 getOrigin 在 0.0.0.0 下不可用）。\n"
+        "\tconst appRootUrl = () => publicUrl ?? localWebUrl(ctx);\n",
+        rel + ": advertisedUrl loopback",
+    )
+    text = replace_all(
+        text,
+        "Advertised URL of the DeepSeek Harness Web GUI serving this session.",
+        "Canonical local URL of the USB Harness Web GUI serving this session.",
+        rel + ": shellEnv 描述",
+    )
+    text = replace_once(
+        text,
+        "resolve: () => ({ [DSH_WEB_URL]: appRootUrl() })",
+        "resolve: () => ({ [DSH_WEB_URL]: localWebUrl(runtimeCtx) })",
+        rel + ": shellEnv loopback",
+    )
+
+    # ⑤ 启动行：本地 URL + (LAN: http://<ip>:<port>/?token=...)。
+    old_line = (
+        '\t\t\tconst webUrl = appRootUrl();\n'
+        '\t\t\tconst authenticatedUrl = connectionCtx.connection.authenticatedUrl(webUrl);\n'
+        '\t\t\tANNOUNCED_ROOTS.add(connectionCtx.root);\n'
+        '\t\t\tif (config.printUrl) console.log(`dsh web: ${authenticatedUrl}`);\n'
+    )
+    new_line = (
+        '\t\t\tconst webUrl = localWebUrl(connectionCtx);\n'
+        '\t\t\tconst authenticatedUrl = connectionCtx.connection.authenticatedUrl(webUrl);\n'
+        '\t\t\tconst lanCandidate = runtime.lanAddresses[0];\n'
+        '\t\t\tconst port = connectionCtx.webServer.port;\n'
+        '\t\t\tconst lanUrl = lanCandidate === void 0 ? void 0 : connectionCtx.connection.authenticatedUrl(`http://${lanCandidate}:${String(port)}`);\n'
+        '\t\t\tANNOUNCED_ROOTS.add(connectionCtx.root);\n'
+        '\t\t\tif (config.printUrl) console.log(`dsh web: ${authenticatedUrl}${lanUrl === void 0 ? "" : ` (LAN: ${lanUrl})`}`);\n'
+    )
+    text = replace_once(text, old_line, new_line, rel + ": LAN 启动行")
+    must("bindUrlHost" not in text and "isLoopbackHost" not in text, rel + ": 通配符判定残留")
+    log(rel, "loopback 归一化 + LAN 自动信任 + (LAN: ...) 启动行")
+    return text
+
+
+def patch_presets_yaml(text, rel):
+    text = replace_all(text, "DeepSeek Harness", "USB Harness", rel + ": 品牌")
+    log(rel, "preset persona 文案 USB Harness")
+    return text
+
+
+def patch_favicon(text, rel):
+    log(rel, "替换为自绘 USB SVG 图标")
+    return USB_FAVICON
+
+
+def patch_index_html(text, rel):
+    text = replace_once(text, "<title>DeepSeek Harness</title>", "<title>USB Harness</title>", rel + ": title")
+    icon_anchor = '    <link rel="icon" type="image/svg+xml" href="./favicon.svg" media="(prefers-color-scheme: light)" />\n'
+    must(icon_anchor in text, rel + ": icon 锚点未命中")
+    text = replace_once(text, icon_anchor, icon_anchor + HTML_POLYFILL, rel + ": crypto.randomUUID polyfill")
+    for old, new in [
+        ('href="./manifest.webmanifest"', 'href="/manifest.webmanifest"'),
+        ('href="./apple-touch-icon.png"', 'href="/apple-touch-icon.png"'),
+        ('href="./favicon-dark.svg"', 'href="/favicon-dark.svg"'),
+        ('href="./favicon.svg"', 'href="/favicon.svg"'),
+        ('src="./assets/', 'src="/assets/'),
+        ('href="./assets/', 'href="/assets/'),
+    ]:
+        text = replace_all(text, old, new, rel + ": 绝对路径 " + old)
+    must("crypto.randomUUID" in text and "<title>USB Harness</title>" in text, rel + ": 前端关键定制缺失")
+    log(rel, "标题 / polyfill / 绝对路径（含 favicon-dark.svg）")
+    return text
+
+
+def patch_manifest(text, rel):
+    text = replace_all(text, '"name": "DeepSeek Harness"', '"name": "USB Harness"', rel + ": name")
+    text = replace_all(text, '"short_name": "DSH"', '"short_name": "USB-H"', rel + ": short_name")
+    text = replace_all(text, '"src": "icon-192.png"', '"src": "/favicon.svg"', rel + ": icon 192")
+    text = replace_all(text, '"src": "icon-512.png"', '"src": "/favicon.svg"', rel + ": icon 512")
+    text = replace_all(text, '"src": "icon-maskable-512.png"', '"src": "/favicon.svg"', rel + ": icon maskable")
+    text = replace_all(text, '"sizes": "192x192"', '"sizes": "any"', rel + ": sizes 192")
+    text = replace_all(text, '"sizes": "512x512"', '"sizes": "any"', rel + ": sizes 512")
+    log(rel, "USB Harness / USB-H + USB SVG 图标")
+    return text
+
+
+PATCHERS = {
+    "dsh/lib/bin-CwxESKe-.js": patch_cli_bin,
+    "dsh/lib/plugin-DC80YBt4.js": patch_cli_bin,
+    "dsh-base/cordis.patch.yml": patch_base_yaml,
+    "dsh-client-ui-brand-official/lib/client.js": patch_brand_official,
+    "dsh-client-ui-conversation/lib/client.js": patch_conversation,
+    "dsh-client-ui-permission-presets/lib/client.js": patch_permission,
+    "dsh-client-ui-settings-models/lib/client.js": patch_settings_models,
+    "dsh-llm-deepseek/lib/index.js": patch_llm_deepseek,
+    "dsh-skill-badge/lib/index.js": patch_skill_badge,
+    "dsh-system-prompt/lib/index.js": patch_system_prompt,
+    "dsh-host-webserver/lib/index.js": patch_host_webserver,
+    "dsh-web-app/lib/index.js": patch_web_app_index,
+    "dsh-web-app/lib/startup.js": patch_startup,
+    "dsh-web-app/presets/cordis.patch.yml": patch_presets_yaml,
+    "dsh-web-frontend/dist/favicon.svg": patch_favicon,
+    "dsh-web-frontend/dist/favicon-dark.svg": patch_favicon,
+    "dsh-web-frontend/dist/index.html": patch_index_html,
+    "dsh-web-frontend/dist/manifest.webmanifest": patch_manifest,
+}
+
+
+def build_all(target):
+    results = {}
+    for rel in PATCH_FILES:
+        src = upstream_path(target, rel)
+        results[rel] = PATCHERS[rel](read(src), rel)
+    return results
+
+
+def extra_files():
+    found = []
+    for dirpath, _dirs, files in os.walk(PATCH_ROOT):
+        for f in files:
+            rel = os.path.relpath(os.path.join(dirpath, f), PATCH_ROOT).replace("\\", "/")
+            if rel not in PATCH_FILES:
+                found.append(rel)
+    return sorted(found)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", required=True)
-    ap.add_argument("--target", required=True)
+    ap.add_argument("--base", required=True, help="旧基线版本（仅记录用途）")
+    ap.add_argument("--target", required=True, help="上游 tarball 版本")
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--diff", action="store_true")
     args = ap.parse_args()
 
-    manifest = build_manifest(args.target)
+    try:
+        results = build_all(args.target)
+    except IntentError as exc:
+        print("!! 定制意图失败: %s" % exc)
+        return 1
+
     problems = []
+    extras = extra_files()
+    if extras:
+        print("\n!! 补丁目录中存在已失效/多余的旧快照文件:")
+        for rel in extras:
+            print("   - %s" % rel)
 
-    for rel in PATCH_FILES:
-        src = upstream(args.target, rel)
-        if not os.path.exists(src):
-            print("!! 上游缺文件: %s (%s)" % (rel, args.target))
-            problems.append(rel)
-            continue
-        out = read(src)
-        log = lambda m, rel=rel: print("   [%s] %s" % (rel.split("/")[0], m))
-
-        for kind, payload in manifest.get(rel, []):
-            if kind == "sub":
-                for old, new in payload:
-                    if old in out:
-                        out = out.replace(old, new)
-                continue
-            if kind == "anchor":
-                for old, new in payload:
-                    if old in out:
-                        out = out.replace(old, new, 1)
-                continue
-            if kind in ("yaml_usb_base",):
-                print("\n== %s ==" % rel); out = apply_base_yaml(out, log); continue
-            if kind == "llm_deepseek_name":
-                print("\n== %s ==" % rel)
-                # provider 面向用户的 name（保留 provider id / 包名不动）
-                n = 0
-                out2 = re.sub(r'(\n\t*name: )"DeepSeek"(\n)', r'\1"USB Harness"\2', out, count=1)
-                if out2 != out:
-                    out = out2; n += 1
-                if 'displayName: "USB Harness"' in out or n:
-                    log("provider name / displayName -> USB Harness")
+    if not args.write:
+        for rel in PATCH_FILES:
+            expected = results[rel]
+            dst = patch_path(rel)
+            current = read(dst) if os.path.isfile(dst) else None
+            if current != expected:
+                print("\n---- %s ----" % rel)
+                if current is None:
+                    print("   (文件不存在)")
                 else:
-                    log("!! provider 显示名锚点未命中（需人工确认）")
-                continue
-            if kind == "document_title_recheck":
-                print("\n== %s ==" % rel)
-                if "DocumentTitle" in out or "document.title" in out:
-                    log("!! 上游重新在本包引入标题逻辑 —— 需人工迁移 USB Harness 定制")
-                    problems.append(rel + " (DocumentTitle 回归，需人工迁移)")
-                else:
-                    log("上游已移出标题逻辑（0.1.5 起由 dsh-web-app/前端承担）；本包仅承载品牌替换")
-                continue
-            if kind == "block_or_fail":
-                print("\n== %s ==" % rel); out = apply_app_boot(out, log); continue
-            if kind == "usb_brand_icon":
-                print("\n== %s ==" % rel); out = apply_brand_icon(out, log); continue
-            if kind == "hero_preview_badge":
-                print("\n== %s ==" % rel); out = apply_hero_preview(out, log); continue
-            if kind == "permission_preset_i18n":
-                print("\n== %s ==" % rel); out = apply_permission_i18n(out, log); continue
-            if kind == "onboarding_custom_provider":
-                print("\n== %s ==" % rel); out = apply_onboarding(out, log); continue
-            if kind == "allow_all_interfaces":
-                print("\n== %s ==" % rel); out = apply_allow_all_interfaces(out, log); continue
-            if kind == "web_index_html":
-                print("\n== %s ==" % rel); out = apply_web_index(out, log); continue
-            if kind == "web_manifest":
-                print("\n== %s ==" % rel)
-                out = out.replace('"name": "DeepSeek Harness"', '"name": "USB Harness"')
-                out = out.replace('"short_name": "DSH"', '"short_name": "USB-H"')
-                log("name/short_name -> USB Harness / USB-H")
-                continue
-            if kind == "web_favicon":
-                print("\n== %s ==" % rel)
-                # favicon 是自绘的 USB 图标，与上游无文本关系，直接沿用现值（不随上游变动）
-                log("favicon 为 USB 自绘图标，保持现值（不受上游基线影响）")
-                continue
+                    diff = difflib.unified_diff(
+                        current.splitlines(), expected.splitlines(),
+                        fromfile="patch(old)", tofile="patch(new)", n=1, lineterm="",
+                    )
+                    print("\n".join(line[:240] for line in list(diff)[:60]))
+                problems.append(rel)
 
-        if args.write:
+    if args.write:
+        for rel in PATCH_FILES:
             dst = patch_path(rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             with open(dst, "w", encoding="utf-8", newline="\n") as f:
-                f.write(out)
-            print("   写入 %s" % os.path.relpath(dst, ROOT))
-        if args.diff:
-            old = read(patch_path(rel))
-            if old is not None and old != out:
-                print("\n---- %s ----" % rel)
-                d = list(difflib.unified_diff(old.splitlines(), out.splitlines(),
-                                              fromfile="patch(old)", tofile="patch(new)", n=1, lineterm=""))
-                print("\n".join(x[:200] for x in d[:80]))
+                f.write(results[rel])
+        for rel in extras:
+            path = patch_path(rel)
+            if os.path.isfile(path):
+                os.remove(path)
+        for dirpath, dirs, files in os.walk(PATCH_ROOT, topdown=False):
+            if not dirs and not files and dirpath != PATCH_ROOT:
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
+        print("\n已写入 %d 个补丁文件，清理 %d 个旧快照文件。" % (len(PATCH_FILES), len(extras)))
+        extras = []
 
-    if problems:
-        print("\n!! 有 %d 个文件无法处理: %s" % (len(problems), problems))
+    if problems or extras:
+        print("\n!! 有 %d 个文件与重建结果不一致（见上）" % len(problems))
         return 1
+    print("\n零差异：brand-patch 与 %s 上游基线重建结果 100%% 对应。" % args.target)
     return 0
 
 

@@ -33,8 +33,9 @@ dsh 的打包缺陷本质是：**子包把彼此声明为 peerDependencies，但
   凡版本范围能匹配本次 dsh 版本的一律纳入。
 
 用法：
-  python .patch-tools/refscan-registry.py --dsh-version 0.1.5-rc.2
-  python .patch-tools/refscan-registry.py --dsh-version 0.1.5-rc.2 --powershell
+  python .patch-tools/refscan-registry.py --dsh-version 0.2.2-rc.5
+  python .patch-tools/refscan-registry.py --dsh-version 0.2.2-rc.5 --emit-ps1
+  python .patch-tools/refscan-registry.py --dsh-version 0.2.2-rc.5 --emit-sh
 """
 
 import argparse
@@ -109,7 +110,7 @@ def is_dsh_family(name, spec, sdk_base):
     return v.startswith(sdk_base)
 
 
-def collect_conflicts(dsh_version, max_nodes=400, verbose=True):
+def collect_conflicts(dsh_version, max_nodes=800, verbose=True):
     """
     遍历依赖闭包，返回：
       peers  —— 闭包中所有 peerDependencies 的并集（包名 -> 引用它的子包集合）
@@ -165,8 +166,10 @@ def collect_conflicts(dsh_version, max_nodes=400, verbose=True):
                         "is_dsh": is_dsh_family(pn, pspec, sdk_base),
                     }
 
-        # 继续沿 dependencies 下钻
-        if depth < 4:
+        # 继续沿 dependencies 下钻。
+        # 0.2.2-rc.5 的闭包已达 313+ 个子包、层级到 depth 9；放宽到 6 层 /
+        # 800 节点，避免深处子包被截断漏掉 peer 声明（放宽前后 need 均为 84，无差异）。
+        if depth < 6:
             for dn, dspec in (pkg.get("dependencies") or {}).items():
                 if dn.startswith("@deepseek-ai/"):
                     queue.append((dn, dspec, depth + 1))
@@ -174,15 +177,17 @@ def collect_conflicts(dsh_version, max_nodes=400, verbose=True):
     return peers, auto, meta, scanned
 
 
-# 额外的第三方补位包：主包依赖树里已存在或需要锁定，版本号独立于 dsh。
-# react 必须锁 18.x：dsh-web-frontend 依赖 react@^18.2.0，用 latest 会拉到 19.x（跨大版本不兼容）。
+# 额外的第三方补位包：闭包扫描不收集非 @deepseek-ai/* 的 peer，故在此手工补。
+#
+# 0.2.2-rc.5 实测核查（只读遍历 npm 注册表全闭包：669 个节点、最大深度 9，
+# 覆盖 dsh-web-frontend / dsh-web / dsh-client-ui-* / dsh-host-webserver / ws）：
+#   - react / react-dom / @types/react / @cfworker/json-schema：全闭包 0 处声明，
+#     上游已由 Vite 预打包，无需再显式安装 → 从本清单移除。
+#   - bufferutil / utf-8-validate：仍由 ws@8.18.0 / 8.18.3 / 8.21.3 声明为
+#     peerDependencies（peerDependenciesMeta 标为 optional 的原生加速包）→ 保留。
 EXTRA_THIRD_PARTY = [
-    ("@cfworker/json-schema", "^4.1.1"),
-    ("react", "^18.3.1"),
-    ("react-dom", "^18.3.1"),
     ("bufferutil", "^4.0.1"),
     ("utf-8-validate", "^5.0.2"),
-    ("@types/react", "^18.3.12"),
 ]
 
 
@@ -213,7 +218,7 @@ def _emit(need, meta, indent, sep, quote, dsh_tmpl, entries_per_line):
         chunk = dsh_family[i:i + entries_per_line]
         lines.append("%s%s" % (indent, sep.join(quote % (p, dsh_tmpl) for p in chunk)))
     third_party += EXTRA_THIRD_PARTY
-    lines.append("%s# --- 主包依赖树里已存在，但版本号独立于 dsh 的第三方包 ---" % indent)
+    lines.append("%s# --- 版本独立于 dsh 的包（cordis-plugin-group 1.x / ws 可选原生加速包） ---" % indent)
     for i in range(0, len(third_party), entries_per_line):
         chunk = third_party[i:i + entries_per_line]
         lines.append("%s%s" % (indent, sep.join("'%s@%s'" % (n, v) for n, v in chunk)))

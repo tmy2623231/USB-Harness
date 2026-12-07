@@ -25,7 +25,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
 ```
 
 脚本会依次完成：
-1. 下载便携版 Node.js（22.x LTS，锁定 `v22.23.2`）→ 解压到 `.cache/runtimes/windows-x64/node/`
+1. 下载便携版 Node.js（24.x LTS，锁定 `v24.23.0` Krypton，满足 dsh `>=24.9.0`）→ 解压到 `.cache/runtimes/windows-x64/node/`
 2. `npm install --prefix .cache/app @deepseek-ai/dsh` → 预装 dsh 及全部依赖到 `.cache/app/node_modules/`
 3. 应用品牌补丁（去 DeepSeek 化）
 4. 初始化 `data/dsh/` 并写入 `.ready.flag`
@@ -62,21 +62,27 @@ powershell -ExecutionPolicy Bypass -File .\scripts\launch-windows.ps1 web
 
 | 文件系统 | 支持度 | 说明 |
 |----------|--------|------|
-| **NTFS** | ✅ 完全支持 | 首选。支持符号链接，`dsh plugin`（pnpm）也可正常用 |
-| **exFAT** | ✅ 核心功能支持 | 推荐用于跨 Win/mac 大文件。符号链接不可用时自动回退为目录复制（见下方说明），核心可用；但 `dsh plugin` 装社区插件需 pnpm，会受限 |
-| **FAT32** | ✅ 核心功能支持 | 单文件 ≤ 4GB 一般够用；回退复制可运行，但不支持符号链接且性能差，不推荐 |
+| **NTFS** | ✅ 完全支持 | 首选。读写性能最好，`dsh plugin`（pnpm）也可正常用 |
+| **exFAT** | ✅ 核心功能支持 | 推荐用于跨 Win/mac 大文件。0.2.2-rc.5 上游原生 symlink-free，核心运行无需链接 / 副本；`dsh plugin` 装社区插件需 pnpm，会受限 |
+| **FAT32** | ✅ 核心功能支持 | 单文件 ≤ 4GB 一般够用；原生无 symlink 可运行，但性能差，不推荐 |
 
-> **为什么 exFAT / FAT32 也能跑核心功能**：本项目通过 `brand-patch` 给 dsh 打了**复制回退补丁**——
-> 启动时创建符号链接（junction）若因文件系统不支持而失败（FAT32/exFAT），自动改为**复制真实包目录**代替链接，
-> 功能完全一致，仅多占约几百 MB 空间。因此核心功能不再依赖 NTFS。
-> 只有需要安装社区插件的 `dsh plugin` 子命令（内部用 pnpm）仍要求 NTFS 或本地磁盘。
+> **为什么 exFAT / FAT32 也能跑核心功能**：`0.2.2-rc.5` 起上游把 `dsh-app-boot` 重构为
+> `profile-resolution-bootstrap.js`，采用**原生 symlink-free 模块解析**——不创建 junction，
+> 也不需要复制真实包目录，`profiles/node_modules/` 不再多占数百 MB。核心功能不再依赖 NTFS。
+> 只有可选扩展 `dsh plugin`（内部用 pnpm）仍要求 NTFS 或本地磁盘。
 
 ## 4. 端口与监听地址
 
 - dsh Web 默认端口 **3080**，本项目默认监听 **`0.0.0.0`（全接口）**——本机 + 局域网均可访问。
-- 已移除 dsh 对 `--host 0.0.0.0` 的安全拒绝（`dsh-web-app/lib/startup.js`），绑定 0.0.0.0 时
-  dsh 会自动信任所有局域网 IP（`resolveLanTrust`），跨机器访问 `/api` 正常。
+- 已移除 dsh 对 `--host 0.0.0.0` 的安全拒绝（双点放行：`dsh-host-webserver/lib/index.js`
+  去掉 `isWildcardAddress` 抛错、`dsh-web-app/lib/startup.js` 去掉 `isWildcardHost` 报错），
+  绑定 0.0.0.0 时 dsh 会把本机非回环 IPv4 加入 `trustedHosts`，跨机器访问 `/api` 正常；
+  `dsh-web-app/lib/index.js` 把回环归一化为 `127.0.0.1:<port>` 并打印 `(LAN: ...)` 提示。
 - `launch-windows.ps1` 启动前会探测 3080 是否被占用：若占用，自动选择下一个可用端口。
+  启动器用 .NET `Process` 并发读取 stdout/stderr 并实时回显落盘（`dsh web:` 链接绿色高亮），
+  修复了 Win11 下只显示空白光标、不出现链接的 GitHub Issue #5；Ctrl+C 会 `taskkill /T /F` 清理子进程树。
+- 需要反向代理 / HTTPS 时，可手动调用 `dsh web` 并传 0.2.2-rc.5 新增的
+  `--public-url <url>` / `--tls-cert <file>` / `--tls-key <file>`（启动器默认不传）。
 - ⚠️ **不要对公网开放**：Web UI 可执行命令、读写文件、管理凭据，0.0.0.0 仅用于可信局域网。
 
 ## 5. 路径 / 权限 / 安全
@@ -110,7 +116,7 @@ bash launch.sh               # 启动（交互菜单；直接启动用 bash laun
 ```
 
 - 支持 `linux-x64` / `linux-arm64` / `darwin-x64` / `darwin-arm64`（自动识别）。
-- 便携 Node 下载自 nodejs.org（`node-v22.23.2-<os>-<arch>.tar.xz`），解压到 `.cache/runtimes/<os>-<arch>/node/`。
+- 便携 Node 下载自 nodejs.org（`node-v24.23.0-<os>-<arch>.tar.xz`），解压到 `.cache/runtimes/<os>-<arch>/node/`。
 - 凭据权限：Linux/macOS 建议 `chmod 600 data/dsh/.credentials.yaml`（Windows 无此概念）。
 - 脚本已通过 `bash -n` 语法校验，且为 LF 换行（Windows 上编辑后勿转成 CRLF）。
 
@@ -118,5 +124,6 @@ bash launch.sh               # 启动（交互菜单；直接启动用 bash laun
 
 - **升级 dsh**：删除 `.cache/app/node_modules` 与 `.cache/app/package*.json`，重跑
   `scripts\setup-windows.ps1`（版本在脚本顶部 `$DshVersion` 可锁定）。
-- **升级便携 Node**：删除 `.cache/runtimes/windows-x64/node`，重跑 setup（版本在 `$NodeVersion`）。
+- **升级便携 Node**：删除 `.cache/runtimes/windows-x64/node`，重跑 setup（版本在 `$NodeVersion`，当前 `24.23.0`）。
+  dsh 0.2.2-rc.5 要求 `>=24.9.0`，Node 22.x / 23.x 已不支持，务必下载含运行时的完整包。
 - **彻底重置**：删除 `data/dsh/` 会清空所有配置、密钥与会话——**操作前先备份**。

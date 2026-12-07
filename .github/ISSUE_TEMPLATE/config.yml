@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 故障排查指南
+    url: https://github.com/tmy2623231/USB-Harness/blob/main/docs/TROUBLESHOOTING.md
+    about: 启动失败、401、模块缺失等常见问题，先查这里
+  - name: 使用说明
+    url: https://github.com/tmy2623231/USB-Harness/blob/main/README.md
+    about: 部署、启动模式与安全须知

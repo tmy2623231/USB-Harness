@@ -62,6 +62,48 @@ mode_label() {
   if [ "$1" = "cli" ]; then printf '命令模式（dsh --profile headless）'; else printf 'Web（图形界面）'; fi
 }
 
+# 可选：额外信任的 Host（--trusted-host）。读取 config/launch.conf 中非注释的
+# trusted_hosts = ... 行与环境变量 DSH_TRUSTED_HOSTS，按逗号/空白拆词、去首尾
+# 空白与引号、保序去重，每行输出一个合法条目；无条目时无输出并返回 0。
+# 以 --host 0.0.0.0 监听时本机网卡 IPv4 已由 dsh 自动信任，这里只透传额外条目。
+get_trusted_hosts() {
+  local raw="" line="" item="" dup=0 j=0
+  local -a seen=()
+  if [ -f "$LAUNCH_CONF" ]; then
+    line="$(sed -n 's/^[[:space:]]*trusted_hosts[[:space:]]*=[[:space:]]*//p' "$LAUNCH_CONF" | tr -d '\r')"
+    line="${line%%$'\n'*}"
+    raw="$line"
+  fi
+  if [ -n "${DSH_TRUSTED_HOSTS:-}" ]; then
+    raw="${raw:+$raw }$DSH_TRUSTED_HOSTS"
+  fi
+  [ -z "$raw" ] && return 0
+
+  # 先剥除可选引号：否则被引号包住的 "host1, host2" 会在逗号处被拆坏
+  local q1='"' q2="'"
+  raw="${raw//$q1/}"
+  raw="${raw//$q2/}"
+  local IFS=$' ,\t\n'
+  for item in $raw; do
+    # 去首尾空白（split 已去掉空白，这里兜底处理引号残留的边界情况）
+    item="${item#"${item%%[![:space:]]*}"}"
+    item="${item%"${item##*[![:space:]]}"}"
+    [ -z "$item" ] && continue
+    # 只放行 authority 允许的字符，避免把引号/空白/元字符带进命令行参数
+    case "$item" in
+      *[!A-Za-z0-9._:-]*|*'['*|*']'*) continue ;;
+    esac
+    dup=0
+    for j in ${seen[@]+"${seen[@]}"}; do
+      if [ "$j" = "$item" ]; then dup=1; break; fi
+    done
+    [ "$dup" -eq 1 ] && continue
+    seen+=("$item")
+    printf '%s\n' "$item"
+  done
+  return 0
+}
+
 echo ""
 echo "============================================"
 echo "   USB Harness — 便携式 AI 助手"
@@ -119,13 +161,24 @@ start_web() {
   echo "  LAN: http://<本机IP>:$PORT"
   echo "  按 Ctrl+C 停止服务"
   echo ""
+  # 可选：把 config/launch.conf / DSH_TRUSTED_HOSTS 里的额外 Host 透传给 dsh。
+  local extra_args=()
+  local trusted_display="" h
+  while IFS= read -r h; do
+    [ -z "$h" ] && continue
+    extra_args+=(--trusted-host "$h")
+    if [ -z "$trusted_display" ]; then trusted_display="$h"; else trusted_display="$trusted_display, $h"; fi
+  done < <(get_trusted_hosts)
+  if [ -n "$trusted_display" ]; then
+    echo "  额外信任 Host: $trusted_display"
+  fi
   # USB Harness: dsh 自己打开的是 http://0.0.0.0:port（浏览器不可访问），故加 --no-open，
   # 并且这里也**不再代为打开浏览器**——地址直接打印在控制台，由用户自行打开。
   # exec 只能作用于外部命令，函数 dsh 不能 exec，这里按 CLI 是否存在显式展开
   if [ -f "$DSH_CLI" ]; then
-    exec "$NODE_BIN" "$DSH_CLI" web --port "$PORT" --host 0.0.0.0 --no-open 2>&1 | tee -a "$LOG_FILE"
+    exec "$NODE_BIN" "$DSH_CLI" web --port "$PORT" --host 0.0.0.0 --no-open ${extra_args[@]+"${extra_args[@]}"} 2>&1 | tee -a "$LOG_FILE"
   else
-    exec "$DSH_BIN" web --port "$PORT" --host 0.0.0.0 --no-open 2>&1 | tee -a "$LOG_FILE"
+    exec "$DSH_BIN" web --port "$PORT" --host 0.0.0.0 --no-open ${extra_args[@]+"${extra_args[@]}"} 2>&1 | tee -a "$LOG_FILE"
   fi
 }
 

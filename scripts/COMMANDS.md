@@ -117,8 +117,7 @@ DSH_TRUSTED_HOSTS='198.51.100.10, my-host.local' bash launch.sh
 - **普通用户**：新版本发布后，直接到 [Releases 页](https://github.com/tmy2623231/USB-Harness/releases/latest)
   下载最新完整包覆盖解压（`data/dsh/` 配置、密钥、会话全部沿用）。
 - **维护者**：适配新版 dsh 的流程（改版本号 → 校验补丁基线 → 重定 peer 清单 → 重装验证）
-  见 [README「维护者：适配新版 dsh 的流程」](../README.md) 与
-  [docs/RELEASE_README_SYNC.md](../docs/RELEASE_README_SYNC.md)。
+  见 [发布同步规范（维护者升级流程）](../docs/RELEASE_README_SYNC.md)。
 
 ## 常见问题
 

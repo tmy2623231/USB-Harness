@@ -26,6 +26,77 @@
 | 从 U 盘被拒绝执行 | 组策略禁止可移动介质运行 | 复制到本地磁盘运行；或 IT 放行 |
 | 报路径过长（260 字符） | U 盘挂在深路径 | 放到盘符根目录；开启长路径支持 |
 
+## 命令模式（`--profile headless`）验证与「像报错」的正常提示
+
+启动器菜单 `[2]` 的命令模式底层就是 `dsh --profile headless "<命令>"`：它把推理过程写 stderr、
+最终答案写 stdout，跑完即退出——这是上游的**有意设计**，不是缺陷
+（`dsh --profile headless --help` 原文：*"Answer one task, stream reasoning to stderr,
+print the final assistant message, and exit."*）。因此命令模式**没有独立于模型的验证方式**，
+必须有一个可用模型才能跑出答案。
+
+### 怎么验证命令模式真的能用
+
+判据分两层：
+
+| 现象 | 含义 |
+|------|------|
+| `dsh: NO_ADAPTER: no adapter registered for provider "deepseek"` | **插件树已加载成功，只是没配模型**。调用链路是通的，缺的只是模型凭据 |
+| 打印出模型生成的答案 | 全链路可用 |
+
+验证步骤：先在 **Web 界面 → 设置 → 模型** 里配好一个自定义 OpenAI 兼容提供方，
+再回到命令模式发一条简单命令（例如 `1+1 等于几`）。能打印出答案即代表命令模式正常。
+
+也可以绕过启动器直接测（最直接）：
+
+```bash
+export DSH_HOME="<解压目录>/data/dsh"
+"<解压目录>/.cache/runtimes/windows-x64/node/node.exe" \
+  "<解压目录>/.cache/app/node_modules/@deepseek-ai/dsh/lib/bin.js" \
+  --profile headless "1+1 等于几"
+```
+
+> `NO_ADAPTER` 时报错走的是 stderr。后续包装热修复起启动器已能正确区分两条流，
+> 不会再渲染成红字，且 `NO_ADAPTER` 被明确识别为「未配模型」并给出配置指引；
+> 该进程退出码为 0，属正常终态。
+
+### 没配模型时「看起来像报错」的正常提示
+
+| 场景 | 现象 | 是否正常 |
+|------|------|----------|
+| 命令模式 | 提示 `NO_ADAPTER` / `no adapter registered for provider "deepseek"` | ✅ 正常。插件树已完整加载，只是没有可用的模型适配器 |
+| Web 对话 | 发消息报模型不可用 / 无适配器 | ✅ 正常。同上，去「设置 → 模型」配好即可 |
+| 启动阶段 | 控制台出现 `error:` 开头的红字（PowerShell 的 `NativeCommandError`） | ✅ 多数正常。Node 把 stderr 写警告时，PowerShell 会统一渲染成红字 |
+
+**历史坑位**：早期包装版本（0.1.5 系列）用 PowerShell 的 `2>>file | Tee-Object` 接管道，
+PowerShell 会把 Node 的每一行 stderr 当**错误流**解释，逐行渲染成红字：
+
+```
+node.exe : dsh: reasoning:
++ CategoryInfo : NotSpecified: (dsh: reasoning::String) [], RemoteException
++ FullyQualifiedErrorId : NativeCommandError
+```
+
+后果是**满屏红字把真正的答案淹没**——用户以为程序崩了，其实任务成功了；
+而且 `2>>` 重定向还会让 `err.log` 写成 0 字节，日志同时失效。现已改用 .NET `Process`
+对象分别读取两条流（实测 stdout 7 B / stderr 123 B 干净分离）。
+**看到红字 `NativeCommandError` 不代表失败**——请以「最终答案」区块和退出码为准。
+（Web 启动侧的同类红字问题见上文 Issue #5 / `dsh-web.err.log` 两行。）
+
+> **判断口径**：只要 Web 首页能打开、插件列表能加载，就说明程序本身没问题，缺的只是模型配置。
+> **真正需要警惕的是浏览器里出现 `Failed to load plugins`**——那说明某个补丁产物在浏览器端
+> 执行时抛错了，属于**程序缺陷，请反馈**。
+
+### `--profile tui` 档位不存在
+
+`0.1.5+` 官方出厂自带的档位只有 **`web` / `acp` / `headless` / `sdk`** 四个。
+`dsh --help` 的示例里会出现 `--profile tui`，但那份帮助**原文本身就写了限定条件**
+（`assuming the tui profile is installed`）——官方出货的 bundle 清单里**没有 tui**，
+实测 `dsh --profile tui` 会报 `profile "tui" does not exist`。即上游**预留了 tui 档位接口
+但未出货**，需要时可自行用 `dsh plugin --profile tui add <包名>` 装第三方实现。
+
+> 注：npm 上的 `@deepseek-ai/dsh-terminal` **不是**终端界面（TUI），它是给 agent 驱动
+> PTY 会话用的工具，与「给人用的交互式终端 UI」是两回事。
+
 ## 局域网访问设置页报错「加载提供方目录失败: settings are unavailable in this browser」或 401/403（Issue #4）
 
 ### 症状
